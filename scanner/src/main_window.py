@@ -43,7 +43,7 @@ from PyQt6.QtWidgets import (
 from . import styles
 from .api_client import ApiClient
 from .config import ScannerConfig
-from .exceptions import ApiError
+from .exceptions import ApiError, OfflineQueueFullError
 from .nfc_reader import NfcReaderThread
 from .offline import OfflineManager
 from .qr_reader import QrReaderThread
@@ -545,12 +545,18 @@ class MainWindow(QWidget):
         if action == "auto":
             action = "checkout" if serial in self._offline_open_serials else "checkin"
 
-        self.offline.queue_event({
-            "serial": serial, "nfc_payload": nfc_payload,
-            "totp_code": totp_code, "method": method,
-            "selfie_base64": selfie_b64, "action": action,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        })
+        try:
+            self.offline.queue_event({
+                "serial": serial, "nfc_payload": nfc_payload,
+                "totp_code": totp_code, "method": method,
+                "selfie_base64": selfie_b64, "action": action,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+        except OfflineQueueFullError:
+            self._show_error("Offline queue full. Scan not saved. Contact an admin to reconnect.")
+            self._event_log.add_event("Offline queue full; scan not saved", success=False)
+            self._update_queue_pill()
+            return
 
         if action == "checkout":
             self._offline_open_serials.discard(serial)
