@@ -1,8 +1,11 @@
 import { createApiClient } from '../../../shared/auth-client/apiClient';
+import { Capacitor } from '@capacitor/core';
 
 const API_BASE = import.meta.env.VITE_API_URL || '';
 
-export const { apiFetch, apiRequest } = createApiClient(API_BASE, 'member', 'access_token', 'meridian_user', '/login');
+export const { apiFetch, apiRequest, authLock } = createApiClient(
+  API_BASE, 'member', 'access_token', 'meridian_user', '/login', Capacitor.isNativePlatform(),
+);
 
 // Notifications
 export interface NotificationItem {

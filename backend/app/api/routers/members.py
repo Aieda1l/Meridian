@@ -279,7 +279,9 @@ async def update_member(
         ip_address=request.client.host if request.client else None,
     )
 
-    return await _decrypt_member(db, member)
+    result = await _decrypt_member(db, member)
+    await db.commit()
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -311,6 +313,7 @@ async def delete_member(
         detail={"member_number": member.member_number},
         ip_address=request.client.host if request.client else None,
     )
+    await db.commit()
 
 
 # ---------------------------------------------------------------------------

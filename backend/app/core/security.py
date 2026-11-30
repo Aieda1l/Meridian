@@ -56,6 +56,12 @@ def verify_password(plain: str, hashed: str) -> bool:
 # JWT helpers
 # ---------------------------------------------------------------------------
 
+def _session_signing_key() -> bytes:
+    # Separate session-aware JWTs from the legacy stateless JWT namespace.
+    # A rollback must not make tokens issued by this backend valid again.
+    return hmac.digest(settings.JWT_SECRET.encode(), b"meridian/auth-session/v1", "sha256")
+
+
 def create_access_token(subject: str, role: str, extra: dict | None = None) -> str:
     now = datetime.now(timezone.utc)
     payload = {
@@ -68,7 +74,7 @@ def create_access_token(subject: str, role: str, extra: dict | None = None) -> s
     }
     if extra:
         payload.update(extra)
-    return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
+    return jwt.encode(payload, _session_signing_key(), algorithm=settings.JWT_ALGORITHM)
 
 
 def create_refresh_token(subject: str, role: str, session: AuthSession) -> str:
@@ -82,13 +88,13 @@ def create_refresh_token(subject: str, role: str, session: AuthSession) -> str:
         "jti": str(session.refresh_jti),
         "sid": str(session.id),
     }
-    return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
+    return jwt.encode(payload, _session_signing_key(), algorithm=settings.JWT_ALGORITHM)
 
 
-def decode_token(token: str) -> dict:
+def decode_token(token: str, *, verify_exp: bool = True) -> dict:
     """Decode and verify a JWT. Raises HTTPException on failure."""
     try:
-        return jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+        return jwt.decode(token, _session_signing_key(), algorithms=[settings.JWT_ALGORITHM], options={"verify_exp": verify_exp})
     except JWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -102,6 +108,21 @@ def token_uuid(payload: dict, claim: str) -> uuid.UUID:
         return uuid.UUID(payload[claim])
     except (KeyError, ValueError, TypeError, AttributeError) as exc:
         raise HTTPException(status_code=401, detail="Invalid token payload") from exc
+
+
+def require_matching_access_session(auth: str, refresh_payload: dict) -> None:
+    """Use a signed access token only to correlate a cookie operation to its session.
+
+    Expired access tokens may identify a session, but never authenticate a request.
+    Legacy cookie-only callers need not supply an access token.
+    """
+    if not auth.startswith("Bearer "):
+        return
+    access = decode_token(auth[7:], verify_exp=False)
+    if access.get("type") != "access":
+        raise HTTPException(status_code=401, detail="Invalid token type")
+    if any(token_uuid(access, claim) != token_uuid(refresh_payload, claim) for claim in ("sid", "sub")):
+        raise HTTPException(status_code=409, detail="Session changed")
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +248,7 @@ async def get_refresh_token_payload(
     payload = decode_token(token)
     if payload.get("type") != "refresh":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type")
+    require_matching_access_session(request.headers.get("Authorization", ""), payload)
     return payload
 
 

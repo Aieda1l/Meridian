@@ -2,7 +2,7 @@ import { createApiClient } from '../../../shared/auth-client/apiClient';
 
 const API_BASE = import.meta.env.VITE_API_URL || '';
 
-export const { apiFetch, apiRequest } = createApiClient(API_BASE, 'admin', 'admin_access_token', 'meridian_admin_user', '/admin/login');
+export const { apiFetch, apiRequest, authLock } = createApiClient(API_BASE, 'admin', 'admin_access_token', 'meridian_admin_user', '/admin/login');
 
 // Convenience helpers
 

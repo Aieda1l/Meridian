@@ -31,6 +31,7 @@ from app.core.security import (
     get_refresh_token_payload,
     hash_password,
     require_admin,
+    require_matching_access_session,
     token_uuid,
     verify_password,
 )
@@ -125,10 +126,12 @@ async def login(
             if previous.get("type") == "refresh":
                 previous_session_id = token_uuid(previous, "sid")
                 previous_member_id = token_uuid(previous, "sub")
+                previous_jti = token_uuid(previous, "jti")
                 await db.execute(delete(AuthSession).where(
                     AuthSession.id == previous_session_id,
                     AuthSession.member_id == previous_member_id,
                     AuthSession.client == client,
+                    AuthSession.refresh_jti == previous_jti,
                 ))
         except HTTPException:
             pass  # An expired or legacy cookie cannot identify a live session.
@@ -235,23 +238,54 @@ async def logout(
         for name in clients
     ]
     auth = request.headers.get("Authorization", "")
+    corroborated_clients = []
     if auth.startswith("Bearer "):
+        for cookie, _, (name,) in credentials:
+            if not cookie:
+                continue
+            try:
+                cookie_payload = decode_token(cookie)
+            except HTTPException:
+                continue
+            if cookie_payload.get("type") != "refresh" or not cookie_payload.get("sid"):
+                continue
+            try:
+                require_matching_access_session(auth, cookie_payload)
+            except HTTPException:
+                # A targeted logout must never clear a replacement session's cookie.
+                if client:
+                    raise
+            else:
+                corroborated_clients.append(name)
         credentials.append((auth[7:], "access", clients))
     for token, token_type, allowed_clients in credentials:
         if not token:
             continue
         try:
-            payload = decode_token(token)
+            try:
+                payload = decode_token(token)
+            except HTTPException:
+                # A refresh can rotate before logout gets its row lock. A signed
+                # matching access token can still identify that session for
+                # revocation, even after its access lifetime has elapsed.
+                if token_type != "access" or not corroborated_clients:
+                    raise
+                payload = decode_token(token, verify_exp=False)
+                allowed_clients = tuple(corroborated_clients)
             if payload.get("type") != token_type:
                 continue
             session_id = token_uuid(payload, "sid")
             member_id = token_uuid(payload, "sub")
+            refresh_jti = token_uuid(payload, "jti") if token_type == "refresh" else None
         except HTTPException:
             continue
-        await db.execute(delete(AuthSession).where(
+        statement = delete(AuthSession).where(
             AuthSession.id == session_id, AuthSession.member_id == member_id,
             AuthSession.client.in_(allowed_clients),
-        ))
+        )
+        if refresh_jti is not None:
+            statement = statement.where(AuthSession.refresh_jti == refresh_jti)
+        await db.execute(statement)
     await db.commit()
     for name in clients:
         response.delete_cookie(key=_refresh_cookie_name(name), path="/auth", secure=True, httponly=True, samesite="strict")

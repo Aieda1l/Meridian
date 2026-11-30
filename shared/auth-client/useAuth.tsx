@@ -9,7 +9,7 @@
  *   const { AuthProvider } = createAuthProvider({ storageKeyToken: '...', storageKeyUser: '...' });
  */
 import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react';
-import { sameSession, tokenPayload, withAuthLock } from './apiClient';
+import { sameSession, tokenPayload } from './apiClient';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -40,21 +40,13 @@ interface AuthConfig {
   storageKeyUser: string;
   /** apiFetch function from the app's api/client module */
   apiFetch: <T = unknown>(path: string, options?: RequestInit) => Promise<T>;
+  authLock: <T>(action: () => Promise<T>) => Promise<T>;
   client: 'admin' | 'member';
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function getCachedUser(key: string): User | null {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as User) : null;
-  } catch {
-    return null;
-  }
-}
 
 function cacheUser(key: string, u: User | null) {
   if (u) {
@@ -75,11 +67,12 @@ export function createAuthProvider(config: AuthConfig) {
     storageKeyToken,
     storageKeyUser,
     apiFetch,
+    authLock,
     client,
   } = config;
 
   function AuthProvider({ children }: { children: ReactNode }) {
-    const [user, setUser] = useState<User | null>(() => getCachedUser(storageKeyUser));
+    const [user, setUser] = useState<User | null>(null);
     const [loading, setLoading] = useState(true);
 
     const fetchUser = useCallback(async () => {
@@ -113,37 +106,37 @@ export function createAuthProvider(config: AuthConfig) {
     useEffect(() => {
       void fetchUser();
       const onStorage = (event: StorageEvent) => {
-        if (event.key !== storageKeyToken || sameSession(event.oldValue, event.newValue)) return;
-        setUser(null);
-        setLoading(true);
-        void fetchUser();
+        if (event.key === null || (event.key === storageKeyToken && !sameSession(event.oldValue, event.newValue))) {
+          window.location.reload();
+        }
       };
       window.addEventListener('storage', onStorage);
       return () => window.removeEventListener('storage', onStorage);
     }, [fetchUser]);
 
     const login = async (email: string, password: string, extra?: Record<string, unknown>) => {
-      await withAuthLock(storageKeyToken, async () => {
+      await authLock(async () => {
+        const startingToken = localStorage.getItem(storageKeyToken);
         const res = await apiFetch<{ access_token: string }>(`/auth/login?client=${client}`, {
           method: 'POST',
           body: JSON.stringify({ email, password, ...extra }),
         });
+        if (localStorage.getItem(storageKeyToken) !== startingToken) throw new Error('Session changed');
         localStorage.setItem(storageKeyToken, res.access_token);
         cacheUser(storageKeyUser, null);
-        setUser(null);
       });
-      if (!await fetchUser()) throw new Error('Unable to verify your session');
+      window.location.reload();
     };
 
     const logout = async () => {
       const token = localStorage.getItem(storageKeyToken);
-      await withAuthLock(storageKeyToken, async () => {
+      await authLock(async () => {
         if (!sameSession(token, localStorage.getItem(storageKeyToken))) return;
         await apiFetch(`/auth/logout?client=${client}`, { method: 'POST' });
         if (!sameSession(token, localStorage.getItem(storageKeyToken))) return;
         localStorage.removeItem(storageKeyToken);
-        setUser(null);
         cacheUser(storageKeyUser, null);
+        window.location.reload();
       });
     };
 

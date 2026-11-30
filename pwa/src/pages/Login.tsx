@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { useNavigate, Navigate } from 'react-router-dom';
+import { Navigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 
@@ -18,7 +18,6 @@ async function getDeviceFingerprint(): Promise<string> {
 export default function Login() {
   const { login, isAuthenticated, loading: authLoading } = useAuth();
   const { toast } = useToast();
-  const navigate = useNavigate();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -32,7 +31,6 @@ export default function Login() {
     try {
       const fp = await getDeviceFingerprint();
       await login(email, password, { device_fingerprint: fp });
-      navigate('/');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Invalid email or password');
     } finally {

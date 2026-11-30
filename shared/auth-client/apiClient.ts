@@ -1,16 +1,22 @@
 type Client = 'admin' | 'member';
 
-const pending = new Map<string, Promise<unknown>>();
+const nativeQueues = new Map<string, Promise<unknown>>();
 
 /** Serialize credential-changing requests in this origin, including other tabs. */
-export async function withAuthLock<T>(key: string, action: () => Promise<T>): Promise<T> {
-  if (navigator.locks) return await navigator.locks.request(`meridian:${key}`, action);
-  const previous = pending.get(key) ?? Promise.resolve();
-  const result = previous.catch(() => {}).then(action);
-  pending.set(key, result);
-  const cleanup = () => { if (pending.get(key) === result) pending.delete(key); };
-  void result.then(cleanup, cleanup);
-  return result;
+export async function withAuthLock<T>(key: string, action: () => Promise<T>, singleNativeView = false): Promise<T> {
+  if (navigator.locks) return navigator.locks.request(`meridian:${key}`, action);
+  // The packaged member app has one WebView, with no other tabs sharing its
+  // credentials. Its queue has no clock-based expiry while the app is suspended.
+  if (singleNativeView) {
+    const result = (nativeQueues.get(key) ?? Promise.resolve()).catch(() => {}).then(action);
+    nativeQueues.set(key, result);
+    try {
+      return await result;
+    } finally {
+      if (nativeQueues.get(key) === result) nativeQueues.delete(key);
+    }
+  }
+  throw new Error('Secure authentication coordination is unavailable. Update your browser or app to sign in or out.');
 }
 
 export function tokenPayload(token: string | null): { sub?: string; sid?: string } {
@@ -26,8 +32,10 @@ export function tokenPayload(token: string | null): { sub?: string; sid?: string
 
 export function sameSession(first: string | null, second: string | null): boolean {
   if (!first || !second) return false;
-  const sid = tokenPayload(first).sid;
-  return first === second || (!!sid && sid === tokenPayload(second).sid);
+  if (first === second) return true;
+  const firstPayload = tokenPayload(first);
+  const secondPayload = tokenPayload(second);
+  return !!firstPayload.sid && firstPayload.sid === secondPayload.sid && firstPayload.sub === secondPayload.sub;
 }
 
 async function responseError(response: Response): Promise<Error> {
@@ -40,7 +48,12 @@ async function responseError(response: Response): Promise<Error> {
   }
 }
 
-export function createApiClient(base: string, client: Client, tokenKey: string, userKey: string, loginPath: string) {
+export function createApiClient(base: string, client: Client, tokenKey: string, userKey: string, loginPath: string, singleNativeView = false) {
+  const authLock = <T>(action: () => Promise<T>) => withAuthLock(tokenKey, action, singleNativeView);
+  // This document belongs to the session it started with. Replacing the account
+  // requires a fresh document so delayed callbacks cannot act as the new user.
+  const documentToken = localStorage.getItem(tokenKey);
+
   function invalidate(token: string) {
     if (localStorage.getItem(tokenKey) !== token) return;
     localStorage.removeItem(tokenKey);
@@ -49,13 +62,14 @@ export function createApiClient(base: string, client: Client, tokenKey: string, 
   }
 
   async function refresh(staleToken: string): Promise<string> {
-    return withAuthLock(tokenKey, async () => {
+    return authLock(async () => {
       const current = localStorage.getItem(tokenKey);
       if (!current || !sameSession(staleToken, current)) throw new Error('Session changed');
       if (current !== staleToken) return current;
 
       const res = await fetch(`${base}/auth/refresh?client=${client}`, {
         method: 'POST', credentials: 'include',
+        headers: { Authorization: `Bearer ${current}` },
       });
       if (res.status === 401 || res.status === 403) invalidate(current);
       if (!res.ok) throw await responseError(res);
@@ -71,8 +85,10 @@ export function createApiClient(base: string, client: Client, tokenKey: string, 
   }
 
   async function apiRequest(path: string, options: RequestInit = {}): Promise<Response> {
-    const token = localStorage.getItem(tokenKey);
+    const login = /^\/auth\/login(\?|$)/.test(path);
     const authEndpoint = /^\/auth\/(login|logout|refresh)(\?|$)/.test(path);
+    const token = login ? null : localStorage.getItem(tokenKey);
+    if (!login && !sameSession(documentToken, token)) throw new Error('Session changed');
     function request(accessToken: string | null) {
       const headers = new Headers(options.headers);
       if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
@@ -87,7 +103,9 @@ export function createApiClient(base: string, client: Client, tokenKey: string, 
       const refreshed = await refresh(token);
       if (localStorage.getItem(tokenKey) !== refreshed) throw new Error('Session changed');
       res = await request(refreshed);
-      if (res.status === 401) invalidate(refreshed);
+      if (res.status === 401) {
+        await authLock(async () => { invalidate(refreshed); });
+      }
     }
     if (!res.ok) throw await responseError(res);
     if (token && !authEndpoint && !sameSession(token, localStorage.getItem(tokenKey))) {
@@ -102,5 +120,5 @@ export function createApiClient(base: string, client: Client, tokenKey: string, 
     return res.json() as Promise<T>;
   }
 
-  return { apiFetch, apiRequest };
+  return { apiFetch, apiRequest, authLock };
 }
