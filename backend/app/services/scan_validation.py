@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import parse_qs, urlparse
 
 import pyotp
 from redis.asyncio import Redis
@@ -38,7 +38,7 @@ async def validate_nfc_payload(
         # HMAC-SHA256 produces a 64-character hex digest
         if len(received_hmac) != 64:
             return False
-    except Exception:
+    except ValueError:
         return False
 
     # Decrypt member's TOTP secret to use as per-member component
@@ -59,26 +59,28 @@ async def validate_totp_code(
     db: AsyncSession,
     redis_client: Redis,
     pass_serial: str,
+    *,
+    consume: bool = True,
 ) -> bool:
     """Validate a TOTP code and prevent replay.
 
     - Decrypts the member's TOTP secret
     - Validates the code with +-1 window for clock drift
-    - Checks Redis for replay (30-second TTL cache)
-    - Marks the code as used in Redis if valid
+    - Atomically reserves a valid code for 90 seconds when consuming
+    - With consume=False, checks validity without reserving a code for a
+      request that cannot perform an attendance transition
     """
+    if len(code) != 6 or not code.isascii() or not code.isdigit():
+        return False
+
     member_secret = await pgp_decrypt(db, member_totp_secret_encrypted)
 
     totp = pyotp.TOTP(member_secret)
     if not totp.verify(code, valid_window=1):
         return False
 
-    # Check replay prevention
     replay_key = f"totp_used:{pass_serial}:{code}"
-    already_used = await redis_client.get(replay_key)
-    if already_used:
-        return False
+    if not consume:
+        return not await redis_client.get(replay_key)
 
-    # Mark as used with 90-second TTL
-    await redis_client.setex(replay_key, 90, "1")
-    return True
+    return bool(await redis_client.set(replay_key, "1", nx=True, ex=90))
