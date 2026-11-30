@@ -12,6 +12,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives import hashes
 
+from .exceptions import OfflineQueueFullError
+
 logger = logging.getLogger(__name__)
 
 MAX_QUEUE_SIZE = 10_000
@@ -91,18 +93,18 @@ class OfflineManager:
         self._conn.commit()
 
     def queue_event(self, payload: dict) -> None:
-        if self.queue_count >= MAX_QUEUE_SIZE:
-            logger.warning("Offline queue full (%d events) — dropping oldest unsynced event", MAX_QUEUE_SIZE)
-            self._conn.execute(
-                "DELETE FROM offline_queue WHERE id = ("
-                "  SELECT id FROM offline_queue WHERE synced=0 ORDER BY id LIMIT 1"
-                ")"
+        # Count and insert in a single SQLite write statement so concurrent
+        # connections cannot each consume the final available slot.
+        with self._conn:
+            cursor = self._conn.execute(
+                "INSERT INTO offline_queue (payload, timestamp) "
+                "SELECT ?, ? WHERE ("
+                "  SELECT COUNT(*) FROM offline_queue WHERE synced=0"
+                ") < ?",
+                (json.dumps(payload), datetime.now(timezone.utc).isoformat(), MAX_QUEUE_SIZE),
             )
-        self._conn.execute(
-            "INSERT INTO offline_queue (payload, timestamp) VALUES (?, ?)",
-            (json.dumps(payload), datetime.now(timezone.utc).isoformat()),
-        )
-        self._conn.commit()
+            if cursor.rowcount == 0:
+                raise OfflineQueueFullError("Offline queue is full")
 
     def get_pending_events(self) -> list[dict]:
         rows = self._conn.execute(
