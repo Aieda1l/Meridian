@@ -69,8 +69,10 @@ Meridian/
 1. While online, the scanner downloads an encrypted snapshot of active members and whether each member currently has an open session.
 2. On startup, the kiosk loads that cache and restores its cache version/open-session state.
 3. If a transport failure occurs during a scan, the kiosk uses cached session state to decide whether the event is a check-in or checkout.
-4. Offline events are written to SQLite and replayed in order through `/scanner/flush-queue` after connectivity returns.
-5. Unknown members are rejected offline rather than being queued without a cached membership record.
+4. Offline events are written to SQLite with durable event IDs and replayed in order through `/scanner/flush-queue/v2` after connectivity returns. Only explicitly acknowledged events are removed from the pending queue; a lost response can be retried safely.
+5. Unknown members are rejected offline rather than being queued without a cached membership record. Conflicting or unresolved events remain pending, and later unresolved events for that member are deferred. An administrator must reconcile conflicts.
+
+Deploy the backend and migration `007_offline_event_receipts` before updating kiosks. The versioned endpoint prevents new kiosks from sending batches to a backend that cannot acknowledge them. Older kiosks can still send ID-less batches to `/scanner/flush-queue`; unsuccessful legacy batches are rolled back as a unit. If rolling back the backend, retain the receipt table and do not replay unacknowledged events until a compatible backend is restored. Dropping the table discards retry history.
 
 ## Selected API routes
 
@@ -82,6 +84,7 @@ Meridian/
 | `GET /scanner/cache` | Scanner | Offline member/open-session snapshot |
 | `POST /scanner/heartbeat` | Scanner | Connectivity + cache-version check |
 | `POST /scanner/flush-queue` | Scanner | Replay offline events |
+| `POST /scanner/flush-queue/v2` | Scanner | Replay offline events with durable per-event acknowledgements |
 | `GET /admin/dashboard` | Admin/Mentor | Attendance overview |
 | `GET /sessions` | Admin | Filterable session list |
 | `PATCH /sessions/{id}/approve` | Admin | Approve a flagged session |

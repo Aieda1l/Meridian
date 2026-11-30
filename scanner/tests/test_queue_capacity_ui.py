@@ -53,3 +53,42 @@ def test_full_queue_keeps_cached_attendance_state(app, tmp_path, monkeypatch, ac
         window.api.close()
         window.offline.close()
         window.deleteLater()
+
+
+@pytest.mark.parametrize("response_kind", ["partial", "missing", "unknown", "all"])
+def test_flush_clears_only_explicitly_acknowledged_events(app, tmp_path, monkeypatch, response_kind):
+    monkeypatch.setattr(MainWindow, "_start_threads", lambda self: None)
+    monkeypatch.setattr(MainWindow, "_start_timers", lambda self: None)
+    config = ScannerConfig(
+        scanner_id="SYNTHETIC", api_base_url="http://127.0.0.1:18999",
+        api_key="synthetic-test-key", offline_cache_path=str(tmp_path / "members.cache"),
+    )
+    window = MainWindow(config)
+    try:
+        window._online = True
+        window.offline.queue_event({"event": "first"})
+        window.offline.queue_event({"event": "second"})
+        pending = window.offline.get_pending_events()
+        sent_ids = [entry["event_id"] for entry in pending]
+
+        def flush(events):
+            assert [event["event_id"] for event in events] == sent_ids
+            return {
+                "partial": {"acknowledged_event_ids": sent_ids[:1]},
+                "missing": {"processed": 1, "skipped": 1},
+                "unknown": {"acknowledged_event_ids": [sent_ids[0], "unknown"]},
+                "all": {"acknowledged_event_ids": sent_ids},
+            }[response_kind]
+
+        monkeypatch.setattr(window.api, "flush_queue", flush)
+        monkeypatch.setattr(window, "_refresh_cache", lambda: None)
+        window._flush_offline_queue()
+        remaining = window.offline.get_pending_events()
+        expected = {"partial": pending[1:], "missing": pending, "unknown": pending, "all": []}
+        assert remaining == expected[response_kind]
+    finally:
+        window.hide()
+        window._scan_pool.shutdown()
+        window.api.close()
+        window.offline.close()
+        window.deleteLater()

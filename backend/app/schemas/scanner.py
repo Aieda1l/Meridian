@@ -1,6 +1,9 @@
 """Pydantic schemas for the scanner router."""
 from __future__ import annotations
+
 from datetime import datetime
+from uuid import UUID
+
 from pydantic import BaseModel, Field
 
 
@@ -39,6 +42,7 @@ class HeartbeatResponse(BaseModel):
 
 
 class OfflineEvent(BaseModel):
+    event_id: UUID | None = None
     serial: str
     nfc_payload: str | None = None
     totp_code: str | None = None
@@ -56,3 +60,4 @@ class FlushQueueResponse(BaseModel):
     processed: int
     skipped: int
     errors: list[str]
+    acknowledged_event_ids: list[UUID] = Field(default_factory=list)

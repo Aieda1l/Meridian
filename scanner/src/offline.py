@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -82,35 +83,53 @@ class OfflineManager:
     # -- sqlite queue -----------------------------------------------------
 
     def _init_queue_db(self) -> None:
-        self._conn.execute(
-            """CREATE TABLE IF NOT EXISTS offline_queue (
-                id        INTEGER PRIMARY KEY AUTOINCREMENT,
-                payload   TEXT    NOT NULL,
-                timestamp TEXT    NOT NULL,
-                synced    INTEGER DEFAULT 0
-            )"""
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute(
+                """CREATE TABLE IF NOT EXISTS offline_queue (
+                    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                    payload   TEXT    NOT NULL,
+                    timestamp TEXT    NOT NULL,
+                    synced    INTEGER DEFAULT 0,
+                    event_id  TEXT
+                )"""
+            )
+            columns = self._conn.execute("PRAGMA table_info(offline_queue)").fetchall()
+            if not any(column[1] == "event_id" for column in columns):
+                self._conn.execute("ALTER TABLE offline_queue ADD COLUMN event_id TEXT")
+            rows = self._conn.execute(
+                "SELECT id FROM offline_queue WHERE event_id IS NULL AND synced=0"
+            ).fetchall()
+            self._conn.executemany(
+                "UPDATE offline_queue SET event_id=? WHERE id=?",
+                [(str(uuid.uuid4()), row[0]) for row in rows],
+            )
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_offline_queue_event_id ON offline_queue(event_id)"
+            )
 
     def queue_event(self, payload: dict) -> None:
         # Count and insert in a single SQLite write statement so concurrent
         # connections cannot each consume the final available slot.
         with self._conn:
             cursor = self._conn.execute(
-                "INSERT INTO offline_queue (payload, timestamp) "
-                "SELECT ?, ? WHERE ("
+                "INSERT INTO offline_queue (payload, timestamp, event_id) "
+                "SELECT ?, ?, ? WHERE ("
                 "  SELECT COUNT(*) FROM offline_queue WHERE synced=0"
                 ") < ?",
-                (json.dumps(payload), datetime.now(timezone.utc).isoformat(), MAX_QUEUE_SIZE),
+                (json.dumps(payload), datetime.now(timezone.utc).isoformat(), str(uuid.uuid4()), MAX_QUEUE_SIZE),
             )
             if cursor.rowcount == 0:
                 raise OfflineQueueFullError("Offline queue is full")
 
     def get_pending_events(self) -> list[dict]:
         rows = self._conn.execute(
-            "SELECT id, payload, timestamp FROM offline_queue WHERE synced=0 ORDER BY id"
+            "SELECT id, payload, timestamp, event_id FROM offline_queue WHERE synced=0 ORDER BY id"
         ).fetchall()
-        return [{"id": r[0], "payload": json.loads(r[1]), "timestamp": r[2]} for r in rows]
+        return [
+            {"id": r[0], "payload": json.loads(r[1]), "timestamp": r[2], "event_id": r[3]}
+            for r in rows
+        ]
 
     def mark_synced(self, event_ids: list[int]) -> None:
         if not event_ids:

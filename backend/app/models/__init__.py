@@ -4,6 +4,7 @@ from .base import Base, TimestampMixin
 from .season import Season
 from .member import Member, MemberRole, DevicePlatform
 from .scanner import Scanner
+from .offline_event import OfflineEventReceipt
 from .session import Session, CheckInMethod, CheckOutMethod, SessionStatus
 from .hour_warning import HourWarning, WarningType
 from .admin_event import AdminEvent
@@ -18,6 +19,7 @@ __all__ = [
     "MemberRole",
     "DevicePlatform",
     "Scanner",
+    "OfflineEventReceipt",
     "Session",
     "CheckInMethod",
     "CheckOutMethod",

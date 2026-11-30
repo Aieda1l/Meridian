@@ -622,14 +622,26 @@ class MainWindow(QWidget):
         pending = self.offline.get_pending_events()
         if not pending:
             return
-        events = [e["payload"] for e in pending]
+        events = [dict(e["payload"], event_id=e["event_id"]) for e in pending]
         try:
             result = self.api.flush_queue(events)
-            ids = [e["id"] for e in pending]
+            acknowledged = result.get("acknowledged_event_ids")
+            if not isinstance(acknowledged, list) or not all(isinstance(item, str) for item in acknowledged):
+                raise ValueError("Server does not support offline event acknowledgements")
+            pending_ids = {e["event_id"]: e["id"] for e in pending}
+            if not set(acknowledged).issubset(pending_ids):
+                raise ValueError("Server returned an unknown offline event acknowledgement")
+            ids = [pending_ids[event_id] for event_id in set(acknowledged)]
             self.offline.mark_synced(ids)
             self._update_queue_pill()
-            processed = result.get("processed", 0)
-            self._event_log.add_event(f"\u2191  Synced {processed} offline events", success=True)
+            remaining = len(pending) - len(ids)
+            event_label = "event" if len(ids) == 1 else "events"
+            if remaining:
+                self._event_log.add_event(
+                    f"Synced {len(ids)} offline {event_label}; {remaining} pending", success=False,
+                )
+            else:
+                self._event_log.add_event(f"Synced {len(ids)} offline {event_label}", success=True)
             # The server may have processed or skipped events; refresh its
             # canonical open-session state after replay either way.
             self._refresh_cache()

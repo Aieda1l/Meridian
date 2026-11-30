@@ -1,4 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
+import sqlite3
+import uuid
 
 import pytest
 
@@ -51,3 +54,25 @@ def test_concurrent_connections_cannot_overfill_queue(tmp_path, monkeypatch):
     finally:
         first.close()
         second.close()
+
+
+def test_legacy_queue_migrates_pending_events_to_stable_ids(tmp_path):
+    cache_path = tmp_path / "members.cache"
+    with sqlite3.connect(tmp_path / "members_queue.db") as db:
+        db.execute("CREATE TABLE offline_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                   "payload TEXT NOT NULL, timestamp TEXT NOT NULL, synced INTEGER DEFAULT 0)")
+        db.execute("INSERT INTO offline_queue (payload, timestamp) VALUES (?, ?)",
+                   (json.dumps({"event": "legacy"}), "2026-01-01T00:00:00+00:00"))
+    manager = offline.OfflineManager(str(cache_path), "synthetic-test-key")
+    try:
+        manager.queue_event({"event": "new"})
+        events = manager.get_pending_events()
+        assert len({uuid.UUID(event["event_id"]) for event in events}) == 2
+        assert [event["payload"]["event"] for event in events] == ["legacy", "new"]
+    finally:
+        manager.close()
+    manager = offline.OfflineManager(str(cache_path), "synthetic-test-key")
+    try:
+        assert manager.get_pending_events() == events
+    finally:
+        manager.close()

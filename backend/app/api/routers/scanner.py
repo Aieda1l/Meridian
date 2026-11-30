@@ -10,12 +10,15 @@ import hashlib
 import hmac
 import json
 import logging
-from datetime import date, datetime, timedelta, timezone
+import uuid
+from datetime import UTC, date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy import and_, func, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -25,6 +28,7 @@ from app.core.rate_limit import limiter
 from app.core.redis import get_redis
 from app.core.security import get_current_scanner
 from app.models.member import Member
+from app.models.offline_event import OfflineEventReceipt
 from app.models.scanner import Scanner
 from app.models.season import Season
 from app.models.session import CheckInMethod, CheckOutMethod, Session, SessionStatus
@@ -378,108 +382,77 @@ async def scanner_heartbeat(
 # ---------------------------------------------------------------------------
 
 @router.post("/flush-queue", response_model=FlushQueueResponse)
+@router.post("/flush-queue/v2", response_model=FlushQueueResponse)
 async def scanner_flush_queue(
     body: FlushQueueRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
     scanner: Scanner = Depends(get_current_scanner),
 ):
-    """Process a batch of offline-queued scan events.
-
-    Events are processed in order. Conflicting events (e.g. a check-in when
-    an online session already exists for that time window) are skipped.
-    """
+    """Apply ordered offline events and acknowledge only committed receipts."""
     processed = 0
     skipped = 0
     errors: list[str] = []
+    acknowledged: list[uuid.UUID] = []
+    blocked_serials: set[str] = set()
+    scanner_id = scanner.id
+    legacy = any(event.event_id is None for event in body.events)
+    if legacy and any(event.event_id is not None for event in body.events):
+        raise HTTPException(422, "Offline event IDs must be supplied for the entire batch")
+    if legacy and request.url.path.endswith("/v2"):
+        raise HTTPException(422, "Offline event IDs are required for v2")
+    event_ids = [event.event_id for event in body.events if event.event_id is not None]
+    if len(set(event_ids)) != len(event_ids):
+        raise HTTPException(422, "Offline event IDs must be unique within a batch")
 
     for idx, event in enumerate(body.events):
+        serial = event.serial
         try:
-            # Look up member by serial
-            result = await db.execute(
-                select(Member).where(
-                    Member.pass_serial == event.serial,
-                    Member.is_active == True,  # noqa: E712
-                )
-            )
-            member = result.scalar_one_or_none()
-            if member is None:
-                errors.append(f"Event {idx}: member not found for serial {event.serial}")
+            serial = str(uuid.UUID(serial))
+            already_applied = False
+            async with db.begin_nested():
+                if event.event_id is not None:
+                    digest = hashlib.sha256(event.model_dump_json().encode()).hexdigest()
+                    receipt = await db.execute(
+                        insert(OfflineEventReceipt).values(
+                            scanner_id=scanner_id, event_id=event.event_id, payload_digest=digest,
+                        ).on_conflict_do_nothing().returning(OfflineEventReceipt.event_id)
+                    )
+                    if receipt.scalar_one_or_none() is None:
+                        existing = await db.get(OfflineEventReceipt, (scanner_id, event.event_id))
+                        if existing is None or not hmac.compare_digest(existing.payload_digest, digest):
+                            raise HTTPException(409, "Event ID already used with different contents")
+                        already_applied = True
+
+                if not already_applied:
+                    if serial in blocked_serials:
+                        raise HTTPException(409, "Earlier event for member remains pending")
+                    await _apply_offline_event(db, scanner_id, serial, event)
+                    await db.flush()
+            if already_applied:
                 skipped += 1
-                continue
-
-            season = await get_active_season(db)
-
-            if event.action == "checkin":
-                # Check for conflicting open session at that time
-                conflict_result = await db.execute(
-                    select(Session).where(
-                        and_(
-                            Session.member_id == member.id,
-                            Session.check_in_at <= event.timestamp,
-                            (
-                                (Session.check_out_at >= event.timestamp)
-                                | (Session.status == SessionStatus.open)
-                            ),
-                        )
-                    )
-                )
-                if conflict_result.scalars().first() is not None:
-                    skipped += 1
-                    continue
-
-                new_session = Session(
-                    member_id=member.id,
-                    season_id=season.id,
-                    scanner_id=scanner.id,
-                    check_in_at=event.timestamp,
-                    check_in_method=CheckInMethod(event.method),
-                    status=SessionStatus.open,
-                )
-                if event.selfie_base64:
-                    new_session.selfie_url = (
-                        f"selfie://{member.id}/{event.timestamp.isoformat()}"
-                    )
-                db.add(new_session)
+            else:
                 processed += 1
-
-            elif event.action == "checkout":
-                # Find the most recent open session for this member
-                open_result = await db.execute(
-                    select(Session)
-                    .where(
-                        and_(
-                            Session.member_id == member.id,
-                            Session.status == SessionStatus.open,
-                        )
-                    )
-                    .order_by(Session.check_in_at.desc())
-                )
-                open_session = open_result.scalars().first()
-                if open_session is None:
-                    skipped += 1
-                    continue
-
-                close_session(open_session, CheckOutMethod(event.method), event.timestamp)
-
-                if event.selfie_base64:
-                    open_session.selfie_url = (
-                        f"selfie://{member.id}/{event.timestamp.isoformat()}"
-                    )
-                processed += 1
-
-        except Exception as exc:
-            logger.exception("Event %d processing failed", idx)
-            errors.append(f"Event {idx}: {type(exc).__name__}: {exc}")
+            if event.event_id is not None:
+                acknowledged.append(event.event_id)
+        except (HTTPException, SQLAlchemyError, ValueError) as exc:
+            # Preserve unresolved events and avoid exposing database error text
+            # or member identifiers in responses and logs.
+            blocked_serials.add(serial)
+            errors.append(f"Event {idx}: could not reconcile")
             skipped += 1
-
-    await db.flush()
+            if isinstance(exc, SQLAlchemyError):
+                logger.warning("Offline event %d database failure (%s)", idx, type(exc).__name__)
+            if legacy:
+                # Older kiosks discard the entire batch on any 2xx response.
+                # Roll back all events when the batch cannot be fully applied.
+                raise HTTPException(409, "Offline batch requires reconciliation") from None
 
     await log_event(
         db,
         event_type="scanner_flush_queue",
         detail={
-            "scanner_id": scanner.id,
+            "scanner_id": scanner_id,
             "total_events": len(body.events),
             "processed": processed,
             "skipped": skipped,
@@ -487,9 +460,54 @@ async def scanner_flush_queue(
         },
         ip_address=request.client.host if request.client else None,
     )
-
+    # Do not acknowledge events until the transaction (including receipts)
+    # commits. A lost response can then be retried without reapplying scans.
+    await db.commit()
     return FlushQueueResponse(
         processed=processed,
         skipped=skipped,
         errors=errors,
+        acknowledged_event_ids=acknowledged,
     )
+
+
+async def _apply_offline_event(
+    db: AsyncSession, scanner_id: str, serial: str, event: OfflineEvent,
+) -> None:
+    if event.timestamp.utcoffset() is None or event.timestamp > datetime.now(UTC):
+        raise HTTPException(409, "Invalid offline event time")
+
+    member = await _get_member_by_serial(db, serial)
+    if event.action == "checkin":
+        # An offline open session cannot overlap any later or still-open
+        # session. Historical conflicts require reconciliation by an admin.
+        conflict = await db.execute(
+            select(Session.id).where(
+                Session.member_id == member.id,
+                (Session.status == SessionStatus.open)
+                | (Session.check_in_at >= event.timestamp)
+                | (Session.check_out_at > event.timestamp),
+            ).limit(1)
+        )
+        if conflict.scalar_one_or_none() is not None:
+            raise HTTPException(409, "Conflicting attendance session")
+        season = await get_active_season(db)
+        session = Session(
+            member_id=member.id, season_id=season.id, scanner_id=scanner_id,
+            check_in_at=event.timestamp, check_in_method=CheckInMethod(event.method),
+            status=SessionStatus.open,
+        )
+        db.add(session)
+    else:
+        result = await db.execute(
+            select(Session).where(
+                Session.member_id == member.id, Session.status == SessionStatus.open,
+            ).with_for_update()
+        )
+        session = result.scalar_one_or_none()
+        if session is None or event.timestamp < session.check_in_at:
+            raise HTTPException(409, "No matching open attendance session")
+        close_session(session, CheckOutMethod(event.method), event.timestamp)
+
+    if event.selfie_base64:
+        session.selfie_url = f"selfie://{member.id}/{event.timestamp.isoformat()}"
