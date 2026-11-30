@@ -9,6 +9,7 @@
  *   const { AuthProvider } = createAuthProvider({ storageKeyToken: '...', storageKeyUser: '...' });
  */
 import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react';
+import { sameSession, tokenPayload, withAuthLock } from './apiClient';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -29,7 +30,7 @@ interface AuthContextValue {
   loading: boolean;
   isAuthenticated: boolean;
   login: (email: string, password: string, extra?: Record<string, unknown>) => Promise<void>;
-  logout: () => void;
+  logout: () => Promise<void>;
 }
 
 interface AuthConfig {
@@ -39,10 +40,7 @@ interface AuthConfig {
   storageKeyUser: string;
   /** apiFetch function from the app's api/client module */
   apiFetch: <T = unknown>(path: string, options?: RequestInit) => Promise<T>;
-  /** Base API URL for the logout call */
-  apiBaseUrl?: string;
-  /** Path to redirect to on logout */
-  logoutRedirect?: string;
+  client: 'admin' | 'member';
 }
 
 // ---------------------------------------------------------------------------
@@ -77,7 +75,7 @@ export function createAuthProvider(config: AuthConfig) {
     storageKeyToken,
     storageKeyUser,
     apiFetch,
-    apiBaseUrl = '',
+    client,
   } = config;
 
   function AuthProvider({ children }: { children: ReactNode }) {
@@ -90,49 +88,63 @@ export function createAuthProvider(config: AuthConfig) {
         setUser(null);
         cacheUser(storageKeyUser, null);
         setLoading(false);
-        return;
+        return false;
       }
       try {
-        const parts = token.split('.');
-        if (parts.length !== 3) throw new Error('Invalid token structure');
-        let base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-        const pad = base64.length % 4;
-        if (pad) base64 += '='.repeat(4 - pad);
-        const payload = JSON.parse(window.atob(base64));
-        const data = await apiFetch<User>(`/members/${payload.sub}`);
+        const { sub } = tokenPayload(token);
+        if (!sub) throw new Error('Invalid token structure');
+        const data = await apiFetch<User>(`/members/${sub}`);
+        if (!sameSession(token, localStorage.getItem(storageKeyToken))) return false;
         setUser(data);
         cacheUser(storageKeyUser, data);
+        return true;
       } catch {
-        localStorage.removeItem(storageKeyToken);
-        setUser(null);
-        cacheUser(storageKeyUser, null);
+        const current = localStorage.getItem(storageKeyToken);
+        if (!current || sameSession(token, current)) {
+          setUser(null);
+          cacheUser(storageKeyUser, null);
+        }
+        return false;
       } finally {
         setLoading(false);
       }
     }, []);
 
     useEffect(() => {
-      fetchUser();
+      void fetchUser();
+      const onStorage = (event: StorageEvent) => {
+        if (event.key !== storageKeyToken || sameSession(event.oldValue, event.newValue)) return;
+        setUser(null);
+        setLoading(true);
+        void fetchUser();
+      };
+      window.addEventListener('storage', onStorage);
+      return () => window.removeEventListener('storage', onStorage);
     }, [fetchUser]);
 
     const login = async (email: string, password: string, extra?: Record<string, unknown>) => {
-      const res = await apiFetch<{ access_token: string }>('/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ email, password, ...extra }),
+      await withAuthLock(storageKeyToken, async () => {
+        const res = await apiFetch<{ access_token: string }>(`/auth/login?client=${client}`, {
+          method: 'POST',
+          body: JSON.stringify({ email, password, ...extra }),
+        });
+        localStorage.setItem(storageKeyToken, res.access_token);
+        cacheUser(storageKeyUser, null);
+        setUser(null);
       });
-      localStorage.setItem(storageKeyToken, res.access_token);
-      await fetchUser();
+      if (!await fetchUser()) throw new Error('Unable to verify your session');
     };
 
-    const logout = () => {
-      localStorage.removeItem(storageKeyToken);
-      setUser(null);
-      cacheUser(storageKeyUser, null);
-      const base = apiBaseUrl || (typeof import.meta !== 'undefined' ? (import.meta as any).env?.VITE_API_URL || '' : '');
-      fetch(`${base}/auth/logout`, {
-        method: 'POST',
-        credentials: 'include',
-      }).catch(() => {});
+    const logout = async () => {
+      const token = localStorage.getItem(storageKeyToken);
+      await withAuthLock(storageKeyToken, async () => {
+        if (!sameSession(token, localStorage.getItem(storageKeyToken))) return;
+        await apiFetch(`/auth/logout?client=${client}`, { method: 'POST' });
+        if (!sameSession(token, localStorage.getItem(storageKeyToken))) return;
+        localStorage.removeItem(storageKeyToken);
+        setUser(null);
+        cacheUser(storageKeyUser, null);
+      });
     };
 
     return (

@@ -23,5 +23,8 @@ jobs:
           cache-dependency-path: ${{ matrix.app }}/package-lock.json
       - name: Install locked dependencies
         run: npm ci
+      - name: Test shared API authentication
+        if: matrix.app == 'admin'
+        run: node --experimental-strip-types --test ../shared/auth-client/apiClient.test.mjs
       - name: Type check and build
         run: npm run build

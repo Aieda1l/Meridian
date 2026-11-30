@@ -1,6 +1,7 @@
 import { NavLink } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useUnread } from '../context/UnreadContext';
+import { useToast } from '../context/ToastContext';
 
 const NAV_ITEMS = [
   { to: '/', label: 'Dashboard', icon: '\u{1F4CA}' },
@@ -16,6 +17,7 @@ const NAV_ITEMS = [
 export default function Sidebar() {
   const { user, role, logout } = useAuth();
   const { unreadCount } = useUnread();
+  const { toast } = useToast();
 
   return (
     <aside className="w-60 neo-sidebar flex flex-col h-screen sticky top-0">
@@ -56,7 +58,7 @@ export default function Sidebar() {
           </div>
         </div>
         <button
-          onClick={logout}
+          onClick={() => { void logout().catch(() => toast.error('Sign out failed. Check your connection and try again.')); }}
           className="neo-btn neo-btn-danger w-full text-xs py-1.5 justify-center"
         >
           Sign Out

@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Routes, Route, Navigate, NavLink } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { ToastProvider } from './context/ToastContext';
+import { ToastProvider, useToast } from './context/ToastContext';
 import { apiFetch } from './api/client';
 import Home from './pages/Home';
 import Status from './pages/Status';
@@ -13,6 +13,7 @@ import Login from './pages/Login';
 
 function ProtectedLayout() {
   const { isAuthenticated, loading, user, logout } = useAuth();
+  const { toast } = useToast();
   const [unreadCount, setUnreadCount] = useState(0);
 
   useEffect(() => {
@@ -50,7 +51,7 @@ function ProtectedLayout() {
         <span className="font-bold text-lg text-neo-dark">Meridian</span>
         <div className="flex items-center gap-3">
           <span className="text-sm text-neo-muted">{user?.name}</span>
-          <button onClick={logout} className="neo-btn text-xs py-1 px-2">
+          <button onClick={() => { void logout().catch(() => toast.error('Sign out failed. Check your connection and try again.')); }} className="neo-btn text-xs py-1 px-2">
             Logout
           </button>
         </div>

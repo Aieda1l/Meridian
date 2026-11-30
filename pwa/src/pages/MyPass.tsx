@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { useAuth } from '../context/AuthContext';
-import { apiFetch } from '../api/client';
+import { apiFetch, apiRequest } from '../api/client';
 
 // ---------------------------------------------------------------------------
 // Minimal TOTP implementation (RFC 6238 — SHA-1, 6 digits, 30s step)
@@ -182,12 +182,7 @@ export default function MyPass() {
         <button
           onClick={async () => {
             try {
-              const token = localStorage.getItem('access_token');
-              const res = await fetch(
-                `${import.meta.env.VITE_API_URL || ''}/passes/download/${user!.id}`,
-                { headers: token ? { Authorization: `Bearer ${token}` } : {}, credentials: 'include' },
-              );
-              if (!res.ok) throw new Error('Download failed');
+              const res = await apiRequest(`/passes/download/${user!.id}`);
 
               const ct = res.headers.get('content-type') || '';
               if (ct.includes('json')) {

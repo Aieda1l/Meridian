@@ -157,9 +157,15 @@ Without that opt-in, pytest reports the integration test as skipped.
 - Scanner API keys are bcrypt-hashed in the database; the committed scanner config contains no key.
 - TOTP replay prevention uses Redis with a short TTL.
 - NFC payloads are HMAC-SHA256 validated.
-- JWT access/refresh tokens and role checks protect member/admin routes.
+- JWT access tokens are checked against persisted sessions and current member roles. Refresh tokens rotate once per use and extend the configured session lifetime. Signing out revokes the selected application's session, and role changes or deactivation revoke all of the member's sessions.
 - A unique PostgreSQL partial index prevents concurrent creation of multiple open sessions for one member.
 - Offline cache data is encrypted with AES-GCM using a PBKDF2-derived key.
+
+### Authentication upgrade
+
+Apply migration `008_auth_sessions` before starting the new backend, and coordinate the backend, admin and member app releases. Existing tokens issued before this migration are rejected and users must sign in again. The admin and member apps use separate refresh cookies, including for mentors. A successful new login replaces the existing session for that application's browser cookie, without revoking sessions on other devices.
+
+Browser Web Locks coordinate refresh, login and logout across tabs when supported; older browsers and WebViews only serialize within each tab. If a successful rotation response is lost or concurrent tabs use an already-rotated cookie, a fresh sign-in may be required. Signing out requires connectivity to revoke the session on the server. A database downgrade removes session state and requires reauthentication after restoring the session-aware backend. Coordinate any rollback with the frontend versions and treat a rollback to stateless refresh tokens as a security-sensitive operation.
 
 ## License
 

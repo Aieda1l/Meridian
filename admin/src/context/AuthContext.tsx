@@ -8,6 +8,7 @@ const STORAGE_KEY_TOKEN = 'admin_access_token';
 const STORAGE_KEY_USER = 'meridian_admin_user';
 
 const { AuthProvider } = createAuthProvider({
+  client: 'admin',
   storageKeyToken: STORAGE_KEY_TOKEN,
   storageKeyUser: STORAGE_KEY_USER,
   apiFetch,

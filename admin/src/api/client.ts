@@ -1,68 +1,8 @@
+import { createApiClient } from '../../../shared/auth-client/apiClient';
+
 const API_BASE = import.meta.env.VITE_API_URL || '';
 
-/** Shared refresh promise so concurrent 401s don't trigger multiple refreshes. */
-let refreshPromise: Promise<string> | null = null;
-
-async function doRefresh(): Promise<string> {
-  const refreshRes = await fetch(`${API_BASE}/auth/refresh?client=admin`, {
-    method: 'POST',
-    credentials: 'include',
-  });
-  if (!refreshRes.ok) {
-    throw new Error('Refresh failed');
-  }
-  const { access_token } = await refreshRes.json();
-  localStorage.setItem('admin_access_token', access_token);
-  return access_token;
-}
-
-export async function apiFetch<T = unknown>(path: string, options: RequestInit = {}, _retried = false): Promise<T> {
-  const token = localStorage.getItem('admin_access_token');
-
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(options.headers as Record<string, string> | undefined),
-    },
-    credentials: 'include',
-  });
-
-  if (res.status === 401) {
-    if (_retried) {
-      localStorage.removeItem('admin_access_token');
-      window.location.href = '/admin/login';
-      throw new Error('Session expired');
-    }
-    try {
-      if (!refreshPromise) {
-        refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
-      }
-      await refreshPromise;
-      return apiFetch<T>(path, options, true);
-    } catch {
-      localStorage.removeItem('admin_access_token');
-      window.location.href = '/admin/login';
-      throw new Error('Session expired');
-    }
-  }
-
-  if (!res.ok) {
-    const text = await res.text();
-    let message = text;
-    try {
-      const json = JSON.parse(text);
-      message = json.detail || json.message || text;
-    } catch {
-      message = text.slice(0, 200);
-    }
-    throw new Error(message);
-  }
-
-  if (res.status === 204) return undefined as T;
-  return res.json() as Promise<T>;
-}
+export const { apiFetch, apiRequest } = createApiClient(API_BASE, 'admin', 'admin_access_token', 'meridian_admin_user', '/admin/login');
 
 // Convenience helpers
 
@@ -114,7 +54,6 @@ export interface ExportOptions {
 }
 
 export const getExport = async (opts: ExportOptions) => {
-  const token = localStorage.getItem('admin_access_token');
   const params = new URLSearchParams({
     season_id: opts.seasonId,
     format: opts.format,
@@ -126,11 +65,7 @@ export const getExport = async (opts: ExportOptions) => {
   if (opts.includeSummary === false) {
     params.set('include_summary', 'false');
   }
-  const res = await fetch(
-    `${API_BASE}/admin/export?${params}`,
-    { headers: token ? { Authorization: `Bearer ${token}` } : {}, credentials: 'include' },
-  );
-  if (!res.ok) throw new Error('Export failed');
+  const res = await apiRequest(`/admin/export?${params}`);
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -141,22 +76,12 @@ export const getExport = async (opts: ExportOptions) => {
 };
 
 export const importMembers = async (file: File) => {
-  const token = localStorage.getItem('admin_access_token');
   const formData = new FormData();
   formData.append('file', file);
-  const res = await fetch(`${API_BASE}/admin/import-members`, {
+  return apiFetch<ImportResult>('/admin/import-members', {
     method: 'POST',
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-    credentials: 'include',
     body: formData,
   });
-  if (!res.ok) {
-    const text = await res.text();
-    let message = text;
-    try { const json = JSON.parse(text); message = json.detail || text; } catch { message = text.slice(0, 200); }
-    throw new Error(message);
-  }
-  return res.json() as Promise<ImportResult>;
 };
 
 export interface ImportResult {
