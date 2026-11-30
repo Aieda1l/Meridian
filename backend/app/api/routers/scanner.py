@@ -55,12 +55,14 @@ router = APIRouter(prefix="/scanner", tags=["scanner"])
 # ---------------------------------------------------------------------------
 
 async def _get_member_by_serial(db: AsyncSession, serial: str) -> Member:
-    """Look up an active member by pass serial. Raises 404 if not found."""
+    """Lock an active member for a scanner attendance transition."""
+    # PostgreSQL FOR NO KEY UPDATE serializes scanner transitions without
+    # blocking foreign-key checks from session timeout notifications.
     result = await db.execute(
         select(Member).where(
             Member.pass_serial == serial,
             Member.is_active == True,  # noqa: E712
-        )
+        ).with_for_update(key_share=True)
     )
     member = result.scalar_one_or_none()
     if member is None:
@@ -77,6 +79,8 @@ async def _validate_scan(
     member: Member,
     db: AsyncSession,
     redis_client: Redis,
+    *,
+    consume: bool = True,
 ) -> None:
     """Run NFC or QR validation. Raises 401 on failure.
 
@@ -117,7 +121,8 @@ async def _validate_scan(
             member_totp_secret_encrypted=member.totp_secret_encrypted,
             db=db,
             redis_client=redis_client,
-            pass_serial=body.serial,
+            pass_serial=str(member.pass_serial),
+            consume=consume,
         )
     else:
         valid = False
@@ -144,7 +149,6 @@ async def scanner_checkin(
 ):
     """Process a scanner check-in event."""
     member = await _get_member_by_serial(db, body.serial)
-    await _validate_scan(body, member, db, redis_client)
 
     # Reject duplicate check-in (member already has an open session)
     open_result = await db.execute(
@@ -153,9 +157,13 @@ async def scanner_checkin(
                 Session.member_id == member.id,
                 Session.status == SessionStatus.open,
             )
-        )
+        ).with_for_update()
     )
-    if open_result.scalar_one_or_none() is not None:
+    open_session = open_result.scalar_one_or_none()
+    # The kiosk retries as checkout after a 409. Validate the credential before
+    # revealing the conflict, reserving it only when a transition can occur.
+    await _validate_scan(body, member, db, redis_client, consume=open_session is None)
+    if open_session is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Member already has an open session",
@@ -226,7 +234,6 @@ async def scanner_checkout(
 ):
     """Process a scanner check-out event."""
     member = await _get_member_by_serial(db, body.serial)
-    await _validate_scan(body, member, db, redis_client)
 
     # Find the open session for this member
     open_result = await db.execute(
@@ -235,9 +242,10 @@ async def scanner_checkout(
                 Session.member_id == member.id,
                 Session.status == SessionStatus.open,
             )
-        )
+        ).with_for_update()
     )
     open_session = open_result.scalar_one_or_none()
+    await _validate_scan(body, member, db, redis_client, consume=open_session is not None)
     if open_session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -246,7 +254,6 @@ async def scanner_checkout(
 
     now = datetime.now(timezone.utc)
 
-    from app.services.checkout import close_session
     close_session(open_session, CheckOutMethod(body.method), now)
 
     # Store selfie reference if provided

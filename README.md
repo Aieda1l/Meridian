@@ -140,7 +140,13 @@ cd backend
 pytest -q
 ```
 
-GitHub Actions runs the backend pytest suite for pull requests and pushes to `main`.
+GitHub Actions provisions disposable PostgreSQL and Redis services, applies Alembic
+migrations, and runs the backend suite including scanner QR attendance integration
+tests for pull requests and pushes to `main`. To run those integration tests locally,
+use a dedicated loopback PostgreSQL database named `meridian_test` and disposable
+Redis, set the backend environment variables to those services with synthetic secrets,
+then run `alembic upgrade head` and `MERIDIAN_TEST_INTEGRATION=1 pytest -q` (Bash).
+Without that opt-in, pytest reports the integration test as skipped.
 
 ## Security notes
 
