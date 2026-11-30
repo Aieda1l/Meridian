@@ -56,11 +56,13 @@ router = APIRouter(prefix="/scanner", tags=["scanner"])
 
 async def _get_member_by_serial(db: AsyncSession, serial: str) -> Member:
     """Lock an active member for a scanner attendance transition."""
+    # PostgreSQL FOR NO KEY UPDATE serializes scanner transitions without
+    # blocking foreign-key checks from session timeout notifications.
     result = await db.execute(
         select(Member).where(
             Member.pass_serial == serial,
             Member.is_active == True,  # noqa: E712
-        ).with_for_update()
+        ).with_for_update(key_share=True)
     )
     member = result.scalar_one_or_none()
     if member is None:

@@ -45,6 +45,7 @@ async def test_qr_attendance_transitions_and_replay(monkeypatch):
     assert urlparse(settings.REDIS_URL).hostname in {"localhost", "127.0.0.1"}
     monkeypatch.setattr(settings, "DEBUG_SKIP_SCAN_VALIDATION", False)
 
+    from app.api.routers.scanner import _get_member_by_serial
     from app.main import app
 
     member_id = uuid.uuid4()
@@ -88,6 +89,17 @@ async def test_qr_attendance_transitions_and_replay(monkeypatch):
     headers = {"X-Scanner-Key": scanner_key}
 
     try:
+        # Timeout processing may insert notifications referencing a member
+        # while holding a session lock. A scanner's member lock must permit
+        # the foreign key's KEY SHARE lock to avoid an inverted lock order.
+        async with async_session_factory() as scanner_db, async_session_factory() as other_db:
+            await _get_member_by_serial(scanner_db, serial)
+            await other_db.execute(
+                select(Member.id).where(Member.id == member_id).with_for_update(
+                    read=True, key_share=True, nowait=True,
+                )
+            )
+
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver", headers=headers,
         ) as client:
