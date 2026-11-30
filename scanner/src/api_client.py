@@ -96,7 +96,7 @@ class ApiClient:
 
     def flush_queue(self, events: list[dict]) -> dict:
         resp = self._client.post(
-            f"{self.base_url}/scanner/flush-queue",
+            f"{self.base_url}/scanner/flush-queue/v2",
             headers=self.headers,
             json={"events": events},
         )
