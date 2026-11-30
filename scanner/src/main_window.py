@@ -635,10 +635,13 @@ class MainWindow(QWidget):
             self.offline.mark_synced(ids)
             self._update_queue_pill()
             remaining = len(pending) - len(ids)
+            event_label = "event" if len(ids) == 1 else "events"
             if remaining:
-                self._event_log.add_event(f"Synced {len(ids)} offline events; {remaining} pending", success=False)
+                self._event_log.add_event(
+                    f"Synced {len(ids)} offline {event_label}; {remaining} pending", success=False,
+                )
             else:
-                self._event_log.add_event(f"Synced {len(ids)} offline events", success=True)
+                self._event_log.add_event(f"Synced {len(ids)} offline {event_label}", success=True)
             # The server may have processed or skipped events; refresh its
             # canonical open-session state after replay either way.
             self._refresh_cache()
