@@ -150,7 +150,7 @@ export default function Members() {
               </label>
               <input
                 type={field === 'password' ? 'password' : field === 'email' ? 'email' : 'text'}
-                value={(form as Record<string, string>)[field]}
+                value={form[field] ?? ''}
                 onChange={(e) => setForm((f) => ({ ...f, [field]: e.target.value }))}
                 className="neo-input"
               />

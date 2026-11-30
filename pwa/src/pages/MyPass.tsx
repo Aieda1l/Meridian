@@ -7,13 +7,13 @@ import { apiFetch } from '../api/client';
 // Minimal TOTP implementation (RFC 6238 — SHA-1, 6 digits, 30s step)
 // ---------------------------------------------------------------------------
 
-async function hmacSha1(keyBytes: Uint8Array, message: Uint8Array): Promise<Uint8Array> {
+async function hmacSha1(keyBytes: Uint8Array<ArrayBuffer>, message: Uint8Array<ArrayBuffer>): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
   const sig = await crypto.subtle.sign('HMAC', key, message);
   return new Uint8Array(sig);
 }
 
-function base32Decode(input: string): Uint8Array {
+function base32Decode(input: string): Uint8Array<ArrayBuffer> {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
   const cleaned = input.replace(/=+$/, '').toUpperCase();
   let bits = '';

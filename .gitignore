@@ -12,7 +12,6 @@ venv/
 node_modules/
 dist/
 .cache/
-package-lock.json
 
 # Environment
 .env
