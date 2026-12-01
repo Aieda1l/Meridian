@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
 import bcrypt
-from fastapi import Cookie, Depends, Header, HTTPException, Request, status
+from fastapi import Depends, Header, HTTPException, Request, status
 from jose import JWTError, jwt
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +23,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.redis import get_redis
 from app.models.member import Member, MemberRole
+from app.models.auth_session import AuthSession
 from app.models.scanner import Scanner
 
 # ---------------------------------------------------------------------------
@@ -55,6 +56,13 @@ def verify_password(plain: str, hashed: str) -> bool:
 # JWT helpers
 # ---------------------------------------------------------------------------
 
+def _session_signing_key() -> bytes:
+    # HKDF-SHA256 separates JWT signing from the existing email HMAC.
+    # The extract step also prevents overlap with arbitrary email inputs.
+    prk = hmac.digest(b"meridian/auth-session/extract/v2", settings.JWT_SECRET.encode(), "sha256")
+    return hmac.digest(prk, b"meridian/auth-session/signing/v2\x01", "sha256")
+
+
 def create_access_token(subject: str, role: str, extra: dict | None = None) -> str:
     now = datetime.now(timezone.utc)
     payload = {
@@ -67,32 +75,55 @@ def create_access_token(subject: str, role: str, extra: dict | None = None) -> s
     }
     if extra:
         payload.update(extra)
-    return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
+    return jwt.encode(payload, _session_signing_key(), algorithm=settings.JWT_ALGORITHM)
 
 
-def create_refresh_token(subject: str, role: str = "student") -> str:
+def create_refresh_token(subject: str, role: str, session: AuthSession) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "sub": subject,
         "type": "refresh",
         "role": role,
         "iat": now,
-        "exp": now + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
-        "jti": str(uuid.uuid4()),
+        "exp": session.expires_at,
+        "jti": str(session.refresh_jti),
+        "sid": str(session.id),
     }
-    return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
+    return jwt.encode(payload, _session_signing_key(), algorithm=settings.JWT_ALGORITHM)
 
 
-def decode_token(token: str) -> dict:
+def decode_token(token: str, *, verify_exp: bool = True) -> dict:
     """Decode and verify a JWT. Raises HTTPException on failure."""
     try:
-        return jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+        return jwt.decode(token, _session_signing_key(), algorithms=[settings.JWT_ALGORITHM], options={"verify_exp": verify_exp})
     except JWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token",
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+
+
+def token_uuid(payload: dict, claim: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(payload[claim])
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=401, detail="Invalid token payload") from exc
+
+
+def require_matching_access_session(auth: str, refresh_payload: dict) -> None:
+    """Use a signed access token only to correlate a cookie operation to its session.
+
+    Expired access tokens may identify a session, but never authenticate a request.
+    Legacy cookie-only callers need not supply an access token.
+    """
+    if not auth.startswith("Bearer "):
+        return
+    access = decode_token(auth[7:], verify_exp=False)
+    if access.get("type") != "access":
+        raise HTTPException(status_code=401, detail="Invalid token type")
+    if any(token_uuid(access, claim) != token_uuid(refresh_payload, claim) for claim in ("sid", "sub")):
+        raise HTTPException(status_code=409, detail="Session changed")
 
 
 # ---------------------------------------------------------------------------
@@ -120,14 +151,17 @@ async def get_current_member(
     if payload.get("type") != "access":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type")
 
-    member_id = payload.get("sub")
-    if not member_id:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload")
-
-    result = await db.execute(select(Member).where(Member.id == member_id, Member.is_active == True))  # noqa: E712
+    member_id = token_uuid(payload, "sub")
+    session_id = token_uuid(payload, "sid")
+    result = await db.execute(
+        select(Member).join(AuthSession, AuthSession.member_id == Member.id).where(
+            Member.id == member_id, Member.is_active.is_(True),
+            AuthSession.id == session_id, AuthSession.expires_at > datetime.now(timezone.utc),
+        )
+    )
     member = result.scalar_one_or_none()
-    if member is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Member not found or inactive")
+    if member is None or member.role.value != payload.get("role"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session invalid or expired")
     return member
 
 
@@ -208,19 +242,23 @@ async def get_refresh_token_payload(
     Uses the 'client' query param to pick the correct cookie name, supporting
     concurrent admin and member sessions on the same domain.
     """
-    client = request.query_params.get("client", "")
-    if client == "admin":
-        token = request.cookies.get("refresh_token_admin")
-    else:
-        token = request.cookies.get("refresh_token")
+    client = request.query_params.get("client", "member")
+    token = request.cookies.get(_refresh_cookie_name(client))
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing refresh token")
     payload = decode_token(token)
     if payload.get("type") != "refresh":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type")
+    require_matching_access_session(request.headers.get("Authorization", ""), payload)
     return payload
 
 
-def _refresh_cookie_name(role: str) -> str:
-    """Return the cookie name for the given role."""
-    return "refresh_token_admin" if role == "admin" else "refresh_token"
+def require_auth_version(request: Request) -> None:
+    """Reject old clients before they can change versioned credentials."""
+    if request.headers.get("X-Meridian-Auth-Version") != "2":
+        raise HTTPException(status_code=403, detail="Update Meridian to sign in or out")
+
+
+def _refresh_cookie_name(client: str) -> str:
+    """Return the cookie name for the given client."""
+    return "meridian_refresh_admin_v2" if client == "admin" else "meridian_refresh_member_v2"

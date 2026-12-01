@@ -51,9 +51,15 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: backend/pyproject.toml
+      - name: Build backend deployment image
+        run: docker build --tag meridian-ci-backend .
+      - name: Apply database migrations
+        run: |
+          docker run --rm --network host \
+            -e DATABASE_URL -e REDIS_URL -e JWT_SECRET -e PGP_SYM_KEY \
+            -e NFC_HMAC_SECRET -e CRON_SECRET -e SCANNER_API_KEY \
+            meridian-ci-backend alembic upgrade head
       - name: Install backend and test dependencies
         run: python -m pip install -e ".[dev]"
-      - name: Apply database migrations
-        run: python -m alembic upgrade head
       - name: Run tests
         run: python -m pytest -q

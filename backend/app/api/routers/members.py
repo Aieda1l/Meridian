@@ -17,13 +17,14 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import String, and_, func, select
+from sqlalchemy import String, and_, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.encryption import pgp_decrypt, pgp_encrypt
 from app.core.security import get_current_member, require_admin
+from app.models.auth_session import AuthSession
 from app.models.member import DevicePlatform, Member, MemberRole
 from app.models.season import Season
 from app.models.session import Session, SessionStatus
@@ -78,9 +79,12 @@ def _require_admin_or_self(current: Member, target_id: uuid.UUID) -> None:
         )
 
 
-async def _get_member_or_404(db: AsyncSession, member_id: uuid.UUID) -> Member:
+async def _get_member_or_404(db: AsyncSession, member_id: uuid.UUID, *, lock: bool = False) -> Member:
     """Fetch a member by UUID or raise 404."""
-    result = await db.execute(select(Member).where(Member.id == member_id))
+    query = select(Member).where(Member.id == member_id)
+    if lock:
+        query = query.with_for_update(key_share=True).execution_options(populate_existing=True)
+    result = await db.execute(query)
     member = result.scalar_one_or_none()
     if member is None:
         raise HTTPException(
@@ -222,9 +226,10 @@ async def update_member(
     admin: Member = Depends(require_admin),
 ):
     """Update member details. Re-encrypts any changed PII fields."""
-    member = await _get_member_or_404(db, member_id)
+    member = await _get_member_or_404(db, member_id, lock=True)
 
     changes: dict[str, str] = {}
+    revoke_sessions = False
 
     # PII fields — re-encrypt if provided
     if body.name is not None:
@@ -243,10 +248,12 @@ async def update_member(
 
     # Plain fields
     if body.role is not None:
+        revoke_sessions = MemberRole(body.role) != member.role
         member.role = MemberRole(body.role)
         changes["role"] = body.role
 
     if body.is_active is not None:
+        revoke_sessions = revoke_sessions or not body.is_active
         member.is_active = body.is_active
         changes["is_active"] = str(body.is_active)
 
@@ -259,6 +266,8 @@ async def update_member(
         changes["season_id"] = body.season_id
 
     await db.flush()
+    if revoke_sessions:
+        await db.execute(delete(AuthSession).where(AuthSession.member_id == member.id))
 
     # Audit log
     await log_event(
@@ -270,7 +279,9 @@ async def update_member(
         ip_address=request.client.host if request.client else None,
     )
 
-    return await _decrypt_member(db, member)
+    result = await _decrypt_member(db, member)
+    await db.commit()
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -285,13 +296,14 @@ async def delete_member(
     admin: Member = Depends(require_admin),
 ):
     """Soft-delete a member: deactivate and revoke pass credentials."""
-    member = await _get_member_or_404(db, member_id)
+    member = await _get_member_or_404(db, member_id, lock=True)
 
     member.is_active = False
     member.device_push_token = None
     member.pass_auth_token_hashed = None
 
     await db.flush()
+    await db.execute(delete(AuthSession).where(AuthSession.member_id == member.id))
 
     await log_event(
         db,
@@ -301,6 +313,7 @@ async def delete_member(
         detail={"member_number": member.member_number},
         ip_address=request.client.host if request.client else None,
     )
+    await db.commit()
 
 
 # ---------------------------------------------------------------------------

@@ -2,15 +2,14 @@
  * PWA authentication context — delegates to the shared auth-client module.
  */
 import { createAuthProvider, useAuth } from '../../../shared/auth-client/useAuth';
-import { apiFetch } from '../api/client';
-
-const STORAGE_KEY_TOKEN = 'access_token';
-const STORAGE_KEY_USER = 'meridian_user';
+import { apiFetch, authLock, tokenKey, userKey } from '../api/client';
 
 const { AuthProvider } = createAuthProvider({
-  storageKeyToken: STORAGE_KEY_TOKEN,
-  storageKeyUser: STORAGE_KEY_USER,
+  client: 'member',
+  storageKeyToken: tokenKey,
+  storageKeyUser: userKey,
   apiFetch,
+  authLock,
 });
 
 export { AuthProvider, useAuth };

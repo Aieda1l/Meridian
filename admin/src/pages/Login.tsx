@@ -1,12 +1,11 @@
 import { useState, type FormEvent } from 'react';
-import { useNavigate, Navigate } from 'react-router-dom';
+import { Navigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 
 export default function Login() {
   const { login, isAuthenticated, loading: authLoading } = useAuth();
   const { toast } = useToast();
-  const navigate = useNavigate();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -19,9 +18,8 @@ export default function Login() {
     setLoading(true);
     try {
       await login(email, password);
-      navigate('/');
-    } catch {
-      toast.error('Invalid credentials or insufficient permissions');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to sign in');
     } finally {
       setLoading(false);
     }

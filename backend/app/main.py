@@ -10,6 +10,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.routers.admin import router as admin_router
 from app.api.routers.auth import router as auth_router
@@ -24,6 +27,7 @@ from app.core.config import settings
 from app.core.database import async_session_factory
 from app.core.rate_limit import limiter
 from app.core.redis import redis as redis_client
+from app.models.auth_session import AuthSession
 from app.services.audit import log_event
 
 logger = logging.getLogger("meridian.autotimeout")
@@ -51,10 +55,23 @@ async def _auto_timeout_loop():
             current_interval = min(current_interval * 2, 300)
 
 
+async def _verify_auth_session_schema(db: AsyncSession) -> None:
+    """Require the authentication session schema before accepting requests."""
+    try:
+        await db.execute(select(AuthSession).limit(0))
+    except SQLAlchemyError as exc:
+        raise RuntimeError(
+            "Authentication session schema unavailable; verify database connectivity "
+            "and apply Alembic migrations before starting the backend."
+        ) from exc
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application startup/shutdown lifecycle."""
-    # Startup: verify Redis connectivity
+    # Startup: verify the required database schema and Redis connectivity.
+    async with async_session_factory() as db:
+        await _verify_auth_session_schema(db)
     await redis_client.ping()
     task = asyncio.create_task(_auto_timeout_loop())
     yield
@@ -81,7 +98,7 @@ if settings.CORS_ORIGINS:
         allow_origins=settings.cors_origins_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Scanner-Key", "X-Cron-Secret"],
+        allow_headers=["Authorization", "Content-Type", "X-Scanner-Key", "X-Cron-Secret", "X-Meridian-Auth-Version"],
     )
 
 
