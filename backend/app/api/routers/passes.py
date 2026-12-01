@@ -72,7 +72,8 @@ async def _get_member_by_serial(
     except ValueError:
         return None
     result = await db.execute(
-        select(Member).where(Member.pass_serial == serial_uuid, Member.is_active == True)  # noqa: E712
+        select(Member).where(Member.pass_serial == serial_uuid, Member.is_active.is_(True))
+        .with_for_update(key_share=True).execution_options(populate_existing=True)
     )
     return result.scalar_one_or_none()
 
@@ -201,6 +202,7 @@ async def apple_register_device(
         ip_address=request.client.host if request.client else None,
     )
 
+    await db.commit()
     return Response(status_code=status.HTTP_201_CREATED)
 
 
@@ -237,6 +239,7 @@ async def apple_unregister_device(
         ip_address=request.client.host if request.client else None,
     )
 
+    await db.commit()
     return Response(status_code=status.HTTP_200_OK)
 
 
@@ -269,7 +272,7 @@ async def apple_get_latest_pass(
                 tzinfo=timezone.utc
             )
             if member.updated_at <= client_date:
-                return Response(status_code=status.HTTP_304_NOT_MODIFIED)
+                return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"Cache-Control": "no-store"})
         except ValueError:
             pass  # Ignore malformed date headers
 
@@ -281,6 +284,7 @@ async def apple_get_latest_pass(
         headers={
             "Content-Disposition": f'attachment; filename="{serial_number}.pkpass"',
             "Last-Modified": datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT"),
+            "Cache-Control": "no-store",
         },
     )
 
@@ -371,11 +375,15 @@ async def android_register_device(
             detail="Can only register your own device"
         )
     result = await db.execute(
-        select(Member).where(Member.id == body.member_id, Member.is_active == True)  # noqa: E712
+        select(Member).where(Member.id == body.member_id, Member.is_active.is_(True))
+        .with_for_update(key_share=True).execution_options(populate_existing=True)
     )
     member = result.scalar_one_or_none()
     if member is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Member not found")
+
+    # Reject sessions revoked while waiting for the member lock.
+    await get_current_member(request, db)
 
     # Check for device binding conflict
     if (
@@ -410,6 +418,7 @@ async def android_register_device(
         ip_address=request.client.host if request.client else None,
     )
 
+    await db.commit()
     return Response(status_code=status.HTTP_201_CREATED)
 
 
@@ -421,6 +430,7 @@ async def android_register_device(
 async def download_pass(
     member_id: uuid.UUID,
     request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     current: Member = Depends(get_current_member),
 ):
@@ -435,13 +445,18 @@ async def download_pass(
         )
 
     result = await db.execute(
-        select(Member).where(Member.id == member_id, Member.is_active == True)  # noqa: E712
+        select(Member).where(Member.id == member_id, Member.is_active.is_(True))
+        .with_for_update(key_share=True).execution_options(populate_existing=True)
     )
     member = result.scalar_one_or_none()
     if member is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Member not found")
 
-    if not member.pass_serial:
+    current = await get_current_member(request, db)
+    if current.id != member_id and current.role.value != "admin":
+        raise HTTPException(status_code=403, detail="You can only download your own pass")
+
+    if not member.pass_serial or not member.totp_secret_encrypted:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Member does not have a pass provisioned",
@@ -455,12 +470,16 @@ async def download_pass(
         # Google Wallet flow
         serial_str = str(member.pass_serial)
         name = await pgp_decrypt(db, member.name_encrypted) if member.name_encrypted else ""
+        member_number = member.member_number
+        # Provider requests can be slow. Release the database lock and check
+        # that the credential is still current before returning a Wallet link.
+        await db.commit()
 
         # Ensure the pass object exists in Google Wallet
         await create_or_update_pass(
             issuer_id=settings.GOOGLE_WALLET_ISSUER_ID,  # issuer from settings
             member_name=name,
-            member_number=member.member_number,
+            member_number=member_number,
             pass_serial=serial_str,
             team_name=settings.TEAM_NAME,
             team_number=settings.TEAM_NUMBER,
@@ -470,15 +489,24 @@ async def download_pass(
             issuer_id=settings.GOOGLE_WALLET_ISSUER_ID,
             pass_serial=serial_str,
         )
+        member = await _get_member_by_serial(db, serial_str)
+        current = await get_current_member(request, db)
+        if current.id != member_id and current.role.value != "admin":
+            raise HTTPException(status_code=403, detail="You can only download your own pass")
+        if member is None or member.id != member_id:
+            raise HTTPException(status_code=409, detail="Pass changed while preparing download. Please retry.")
+        response.headers["Cache-Control"] = "no-store"
         return {"platform": "android", "add_to_wallet_url": wallet_url}
     else:
         # Apple Wallet flow
         pkpass_bytes = await _generate_pkpass_for_member(db, member)
+        await db.commit()
 
         return Response(
             content=pkpass_bytes,
             media_type="application/vnd.apple.pkpass",
             headers={
                 "Content-Disposition": f'attachment; filename="{member.pass_serial}.pkpass"',
+                "Cache-Control": "no-store",
             },
         )

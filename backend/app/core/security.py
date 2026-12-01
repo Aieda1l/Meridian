@@ -157,7 +157,7 @@ async def get_current_member(
         select(Member).join(AuthSession, AuthSession.member_id == Member.id).where(
             Member.id == member_id, Member.is_active.is_(True),
             AuthSession.id == session_id, AuthSession.expires_at > datetime.now(timezone.utc),
-        )
+        ).execution_options(populate_existing=True)
     )
     member = result.scalar_one_or_none()
     if member is None or member.role.value != payload.get("role"):

@@ -6,7 +6,7 @@ All endpoints require JWT auth. Most require admin role.
 - GET    /members/{id}       — admin or self
 - PATCH  /members/{id}       — admin only; update member details
 - DELETE /members/{id}       — admin only; soft delete (is_active=false), revokes pass
-- POST   /members/{id}/transfer-pass — admin only; clears device binding
+- POST   /members/{id}/transfer-pass — admin only; rotates pass credentials
 - GET    /members/{id}/hours — admin or self; returns hour totals for active season
 - GET    /members/{id}/sessions — admin or self; paginated session history
 """
@@ -16,8 +16,10 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import String, and_, delete, func, select
+import pyotp
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from sqlalchemy import String, and_, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -26,6 +28,7 @@ from app.core.encryption import pgp_decrypt, pgp_encrypt
 from app.core.security import get_current_member, require_admin
 from app.models.auth_session import AuthSession
 from app.models.member import DevicePlatform, Member, MemberRole
+from app.models.scanner import Scanner
 from app.models.season import Season
 from app.models.session import Session, SessionStatus
 from app.schemas.member import (
@@ -327,14 +330,25 @@ async def transfer_pass(
     db: AsyncSession = Depends(get_db),
     admin: Member = Depends(require_admin),
 ):
-    """Clear device binding so the member can re-provision their pass on a new device."""
-    member = await _get_member_or_404(db, member_id)
-
+    """Revoke existing credentials and allow enrollment on a new device."""
+    member = await _get_member_or_404(db, member_id, lock=True)
+    if (await get_current_member(request, db)).role != MemberRole.admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
     member.device_push_token = None
     member.device_platform = DevicePlatform.none
     member.device_fingerprint = None
+    member.pass_auth_token_hashed = None
+
+    # Preserve unprovisioned members and repair incomplete credential pairs.
+    if member.pass_serial is not None or member.totp_secret_encrypted is not None:
+        member.pass_serial = uuid.uuid4()
+        member.totp_secret_encrypted = await pgp_encrypt(db, pyotp.random_base32())
+        await db.execute(update(Scanner).values(
+            offline_cache_version=Scanner.offline_cache_version + 1,
+        ))
 
     await db.flush()
+    await db.execute(delete(AuthSession).where(AuthSession.member_id == member.id))
 
     await log_event(
         db,
@@ -344,6 +358,7 @@ async def transfer_pass(
         detail={"member_number": member.member_number},
         ip_address=request.client.host if request.client else None,
     )
+    await db.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -353,17 +368,21 @@ async def transfer_pass(
 @router.get("/{member_id}/qr-code")
 async def get_qr_code_data(
     member_id: uuid.UUID,
+    request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     current: Member = Depends(get_current_member),
 ):
     """Return the member's TOTP secret and pass serial for client-side QR generation."""
     _require_admin_or_self(current, member_id)
-    member = await _get_member_or_404(db, member_id)
-
-    if not member.totp_secret_encrypted or not member.pass_serial:
+    member = await _get_member_or_404(db, member_id, lock=True)
+    # Authentication may have preceded a transfer while this request waited.
+    _require_admin_or_self(await get_current_member(request, db), member_id)
+    if not member.is_active or not member.totp_secret_encrypted or not member.pass_serial:
         raise HTTPException(status_code=404, detail="No pass provisioned for this member")
 
     totp_secret = await pgp_decrypt(db, member.totp_secret_encrypted)
+    response.headers["Cache-Control"] = "no-store"
 
     return {
         "serial": str(member.pass_serial),
