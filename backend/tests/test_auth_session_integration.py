@@ -12,7 +12,7 @@ import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from jose import JWTError, jwt
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,6 +38,27 @@ def test_session_signing_key_is_domain_separated():
         legacy_hash = hmac.digest(settings.JWT_SECRET.encode(), value.strip().lower().encode(), hashlib.sha256)
         assert hash_email(value) == legacy_hash.hex()
         assert expected != legacy_hash
+
+
+@pytest.mark.asyncio
+async def test_startup_requires_auth_session_schema():
+    url = make_url(settings.DATABASE_URL)
+    assert url.host in {"localhost", "127.0.0.1"}
+    assert url.database == "meridian_test"
+
+    from app.main import _verify_auth_session_schema
+
+    try:
+        async with async_session_factory() as db:
+            await _verify_auth_session_schema(db)
+            # Hide application tables for this transaction without altering data.
+            await db.execute(text("SET LOCAL search_path TO pg_catalog"))
+            with pytest.raises(RuntimeError, match="apply Alembic migrations"):
+                await _verify_auth_session_schema(db)
+            await db.rollback()
+            await _verify_auth_session_schema(db)
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
