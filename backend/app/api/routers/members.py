@@ -97,6 +97,22 @@ async def _get_member_or_404(db: AsyncSession, member_id: uuid.UUID, *, lock: bo
     return member
 
 
+async def _lock_admin_member_mutation(
+    db: AsyncSession, request: Request, admin_id: uuid.UUID, member_id: uuid.UUID,
+) -> Member:
+    """Lock actor and target in a consistent order before mutating a member."""
+    result = await db.execute(
+        select(Member).where(Member.id.in_({admin_id, member_id})).order_by(Member.id)
+        .with_for_update(key_share=True).execution_options(populate_existing=True)
+    )
+    members = {member.id: member for member in result.scalars()}
+    if (await get_current_member(request, db)).role != MemberRole.admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    if member_id not in members:
+        raise HTTPException(status_code=404, detail="Member not found")
+    return members[member_id]
+
+
 
 
 
@@ -229,7 +245,7 @@ async def update_member(
     admin: Member = Depends(require_admin),
 ):
     """Update member details. Re-encrypts any changed PII fields."""
-    member = await _get_member_or_404(db, member_id, lock=True)
+    member = await _lock_admin_member_mutation(db, request, admin.id, member_id)
 
     changes: dict[str, str] = {}
     revoke_sessions = False
@@ -299,10 +315,11 @@ async def delete_member(
     admin: Member = Depends(require_admin),
 ):
     """Soft-delete a member: deactivate and revoke pass credentials."""
-    member = await _get_member_or_404(db, member_id, lock=True)
+    member = await _lock_admin_member_mutation(db, request, admin.id, member_id)
 
     member.is_active = False
     member.device_push_token = None
+    member.apple_device_id_hash = None
     member.pass_auth_token_hashed = None
 
     await db.flush()
@@ -331,11 +348,10 @@ async def transfer_pass(
     admin: Member = Depends(require_admin),
 ):
     """Revoke existing credentials and allow enrollment on a new device."""
-    member = await _get_member_or_404(db, member_id, lock=True)
-    if (await get_current_member(request, db)).role != MemberRole.admin:
-        raise HTTPException(status_code=403, detail="Admin access required")
+    member = await _lock_admin_member_mutation(db, request, admin.id, member_id)
     member.device_push_token = None
     member.device_platform = DevicePlatform.none
+    member.apple_device_id_hash = None
     member.device_fingerprint = None
     member.pass_auth_token_hashed = None
 

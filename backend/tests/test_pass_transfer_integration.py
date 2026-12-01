@@ -13,7 +13,7 @@ import httpx
 import pyotp
 import pytest
 from fastapi import Depends, Request
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,7 +21,7 @@ from app.core.config import settings
 from app.core.database import async_session_factory, engine, get_db
 from app.core.encryption import pgp_encrypt
 from app.core.redis import redis
-from app.core.security import get_current_member, hash_email
+from app.core.security import get_current_member, hash_email, require_admin
 from app.models import AdminEvent, HourWarning, Member, MemberRole, OfflineEventReceipt, Scanner, Season, Session
 from app.models.member import DevicePlatform
 from app.services.apple_pass import generate_nfc_payload
@@ -54,6 +54,7 @@ async def test_pass_transfer_revokes_credentials_and_waiting_requests(monkeypatc
     }
     pending_event = dict(old_event, event_id=str(uuid.uuid4()), action="checkout", timestamp=now.isoformat())
     monkeypatch.setattr(settings, "DEBUG_SKIP_SCAN_VALIDATION", False)
+    monkeypatch.setattr(settings, "APPLE_PASS_TYPE_ID", "pass.test")
     async with async_session_factory() as db:
         assert (await db.execute(select(Season).where(Season.is_active.is_(True)))).first() is None
         db.add_all([
@@ -127,6 +128,21 @@ async def test_pass_transfer_revokes_credentials_and_waiting_requests(monkeypatc
             old_headers = bearer(await client.post("/auth/login?client=member", json=credentials(member_id, "old-device")))
             assert (await client.post("/auth/login?client=member", json=credentials(member_id))).status_code == 403
             assert (await client.get(qr_path, headers=old_headers)).json()["totp_secret"] == secret
+            old_list_path = "/passes/devices/old-device/registrations/pass.test"
+            other_list_path = "/passes/devices/other-device/registrations/pass.test"
+            # Existing registrations have no device ID. A valid pass and its
+            # original push token are required to restore their scope.
+            assert (await client.get(old_list_path)).status_code == 204
+            assert (await client.get(other_list_path)).status_code == 204
+            assert (await client.post(old_apple_path, headers=apple_headers, json={"pushToken": "wrong"})).status_code == 409
+            assert (await client.post(old_apple_path, headers=apple_headers, json={"pushToken": "old-push-token"})).status_code == 201
+            assert (await client.post(old_apple_path, headers=apple_headers, json={"pushToken": "old-push-token"})).status_code == 200
+            assert (await client.get(old_list_path)).json()["serialNumbers"] == [str(serial)]
+            assert (await client.get(other_list_path)).status_code == 204
+            assert (await client.get("/passes/devices/old-device/registrations/pass.other")).status_code == 404
+            assert (await client.delete(old_apple_path.replace("old-device", "other-device"), headers=apple_headers)).status_code == 404
+            assert (await client.post(old_apple_path.replace("old-device", "other-device"), headers=apple_headers, json={"pushToken": "old-push-token"})).status_code == 409
+            assert (await client.post(android_path, headers=old_headers, json={"member_id": str(member_id), "push_token": "old-push-token"})).status_code == 409
             assert (await admin.get("/scanner/cache", headers=scanner_headers)).json()["cache_version"] == 7
             assert (await client.post(f"{path}/transfer-pass", headers=old_headers)).status_code == 403
             receipt = await client.post("/scanner/flush-queue/v2", headers=scanner_headers, json={"events": [old_event]})
@@ -143,8 +159,19 @@ async def test_pass_transfer_revokes_credentials_and_waiting_requests(monkeypatc
                 member = await db.get(Member, member_id)
                 assert member.device_fingerprint == "old-device"
                 assert member.device_push_token == "old-push-token"
+                assert member.apple_device_id_hash == hashlib.sha256(b"old-device").hexdigest()
                 assert (await db.get(Scanner, scanner_id)).offline_cache_version == 7
-                assert await db.scalar(select(AdminEvent).where(AdminEvent.target_id == member_id)) is None
+                assert await db.scalar(select(AdminEvent).where(AdminEvent.target_id == member_id, AdminEvent.event_type == "pass_transfer_authorized")) is None
+
+            # Model a migrated registration without device scope whose push
+            # token has since changed. Recovery must require admin transfer.
+            async with async_session_factory() as db:
+                member = await db.get(Member, member_id)
+                member.apple_device_id_hash = None
+                await db.commit()
+            assert (await client.get(old_list_path)).status_code == 204
+            assert (await client.delete(old_apple_path, headers=apple_headers)).status_code == 404
+            assert (await client.post(old_apple_path, headers=apple_headers, json={"pushToken": "changed-token"})).status_code == 409
 
             google_download = asyncio.create_task(client.get(download_path, headers={**old_headers, "User-Agent": "Android"}))
             tasks = []
@@ -170,6 +197,7 @@ async def test_pass_transfer_revokes_credentials_and_waiting_requests(monkeypatc
             assert (await client.post(old_apple_path, headers=apple_headers, json={"pushToken": "old-push-token"})).status_code == 404
             assert (await client.delete(old_apple_path, headers=apple_headers)).status_code == 404
             assert (await client.get(f"/passes/latest/pass.test/{serial}", headers=apple_headers)).status_code == 404
+            assert (await client.get(old_list_path)).status_code == 204
             for scan in ({"method": "qr", "totp_code": pyotp.TOTP(secret).now()},
                          {"method": "nfc", "nfc_payload": generate_nfc_payload(str(serial), secret)}):
                 assert (await client.post("/scanner/checkin", headers=scanner_headers,
@@ -211,6 +239,23 @@ async def test_pass_transfer_revokes_credentials_and_waiting_requests(monkeypatc
             new_apple_path = f"/passes/register/new-device/pass.test/{new_pass['serial']}"
             assert (await client.post(new_apple_path, headers=apple_headers, json={"pushToken": "wrong"})).status_code == 401
             new_apple_headers = {"Authorization": f"ApplePass {issued[0]['auth_token']}"}
+            assert (await client.post(new_apple_path, headers=new_apple_headers, json={"pushToken": "changed-token"})).status_code == 201
+            assert (await client.get("/passes/devices/new-device/registrations/pass.test")).json()["serialNumbers"] == [new_pass["serial"]]
+            assert (await client.get(old_list_path)).status_code == 204
+            latest_path = f"/passes/latest/pass.test/{new_pass['serial']}"
+            latest = await client.get(latest_path, headers=new_apple_headers)
+            assert latest.status_code == 200 and latest.content == b"synthetic-pkpass"
+            assert latest.headers["Cache-Control"] == "no-store"
+            async with async_session_factory() as db:
+                updated_at = (await db.get(Member, member_id)).updated_at
+            assert latest.headers["Last-Modified"] == updated_at.astimezone(UTC).strftime("%a, %d %b %Y %H:%M:%S GMT")
+            newer = (updated_at + timedelta(seconds=1)).astimezone(UTC).strftime("%a, %d %b %Y %H:%M:%S GMT")
+            unchanged = await client.get(latest_path, headers={**new_apple_headers, "If-Modified-Since": newer})
+            assert unchanged.status_code == 304 and not unchanged.content
+            assert unchanged.headers["Cache-Control"] == "no-store"
+            assert (await client.post(new_apple_path, headers=new_apple_headers, json={"pushToken": "rotated-apple"})).status_code == 200
+            assert (await client.delete(new_apple_path, headers=new_apple_headers)).status_code == 200
+            assert (await client.get("/passes/devices/new-device/registrations/pass.test")).status_code == 204
             registrations = await asyncio.gather(
                 client.post(new_apple_path, headers=new_apple_headers, json={"pushToken": "apple"}),
                 client.post(android_path, headers=new_headers, json={"member_id": str(member_id), "push_token": "android"}),
@@ -220,6 +265,7 @@ async def test_pass_transfer_revokes_credentials_and_waiting_requests(monkeypatc
                 member = await db.get(Member, member_id)
                 assert member.device_fingerprint == "new-device"
                 assert member.device_push_token in {"apple", "android"}
+                assert member.apple_device_id_hash == (hashlib.sha256(b"new-device").hexdigest() if member.device_platform == DevicePlatform.ios else None)
                 attendance = await db.get(Session, original_session)
                 assert attendance.status.value == "closed" and attendance.duration_minutes >= 5
                 assert await db.get(OfflineEventReceipt, (scanner_id, uuid.UUID(old_event["event_id"]))) is not None
@@ -239,5 +285,186 @@ async def test_pass_transfer_revokes_credentials_and_waiting_requests(monkeypatc
             await db.execute(delete(Season).where(Season.id == season_id))
             await db.commit()
         await redis.delete(f"scanner_auth:{hashlib.sha256(scanner_key.encode()).hexdigest()}", *used_qr_keys)
+        await redis.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reciprocal_admin_pass_transfers_serialize():
+    url = make_url(settings.DATABASE_URL)
+    assert url.host in {"localhost", "127.0.0.1"} and url.database == "meridian_test"
+    from app.main import app
+
+    admin_ids = [uuid.uuid4(), uuid.uuid4()]
+    serials = [uuid.uuid4(), uuid.uuid4()]
+    password = "synthetic-transfer-password"
+    hashed = bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode()
+    async with async_session_factory() as db:
+        for admin_id, serial in zip(admin_ids, serials):
+            db.add(Member(
+                id=admin_id, member_number=admin_id.hex[:12], role=MemberRole.admin,
+                email_hash=hash_email(f"{admin_id}@example.test"), password_hashed=hashed,
+                pass_serial=serial, totp_secret_encrypted=await pgp_encrypt(db, pyotp.random_base32()),
+            ))
+        await db.commit()
+
+    authenticated = asyncio.Queue()
+    release = asyncio.Event()
+
+    async def pause_admin(member: Member = Depends(get_current_member)):
+        assert member.role == MemberRole.admin
+        await authenticated.put(member.id)
+        await release.wait()
+        return member
+
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False, client=("192.0.2.51", 12345))
+    try:
+        async with (
+            httpx.AsyncClient(transport=transport, base_url="https://testserver", headers={"X-Meridian-Auth-Version": "2"}) as first,
+            httpx.AsyncClient(transport=transport, base_url="https://testserver", headers={"X-Meridian-Auth-Version": "2"}) as second,
+        ):
+            clients = [first, second]
+            headers = []
+            for client, admin_id in zip(clients, admin_ids):
+                login = await client.post("/auth/login?client=admin", json={
+                    "email": f"{admin_id}@example.test", "password": password,
+                })
+                assert login.status_code == 200, login.text
+                headers.append({"Authorization": f"Bearer {login.json()['access_token']}"})
+
+            app.dependency_overrides[require_admin] = pause_admin
+            transfers = [asyncio.create_task(client.post(
+                f"/members/{admin_ids[1 - index]}/transfer-pass", headers=headers[index],
+            )) for index, client in enumerate(clients)]
+            try:
+                assert {await asyncio.wait_for(authenticated.get(), 10) for _ in transfers} == set(admin_ids)
+            finally:
+                release.set()
+                responses = await asyncio.wait_for(asyncio.gather(*transfers), 10)
+                app.dependency_overrides.pop(require_admin, None)
+            assert sorted(response.status_code for response in responses) == [204, 401]
+            winner = next(index for index, response in enumerate(responses) if response.status_code == 204)
+            async with async_session_factory() as db:
+                assert (await db.get(Member, admin_ids[winner])).pass_serial == serials[winner]
+                assert (await db.get(Member, admin_ids[1 - winner])).pass_serial != serials[1 - winner]
+                events = (await db.execute(select(AdminEvent).where(
+                    AdminEvent.actor_id.in_(admin_ids), AdminEvent.event_type == "pass_transfer_authorized",
+                ))).scalars().all()
+                assert len(events) == 1 and events[0].actor_id == admin_ids[winner]
+    finally:
+        app.dependency_overrides.pop(require_admin, None)
+        async with async_session_factory() as db:
+            await db.execute(delete(AdminEvent).where(or_(AdminEvent.actor_id.in_(admin_ids), AdminEvent.target_id.in_(admin_ids))))
+            await db.execute(delete(Member).where(Member.id.in_(admin_ids)))
+            await db.commit()
+        await redis.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_pass_transfer_and_reverse_order_offline_batch_serialize(monkeypatch):
+    url = make_url(settings.DATABASE_URL)
+    assert url.host in {"localhost", "127.0.0.1"} and url.database == "meridian_test"
+    assert urlparse(settings.REDIS_URL).hostname in {"localhost", "127.0.0.1"}
+    from app.api.routers import members as member_router, scanner as scanner_router
+    from app.main import app
+
+    admin_id, target_id = sorted([uuid.uuid4(), uuid.uuid4()])
+    ids = [admin_id, target_id]
+    serials = [uuid.uuid4(), uuid.uuid4()]
+    secret = pyotp.random_base32()
+    password = "synthetic-transfer-batch-password"
+    scanner_id, scanner_key = f"test-{uuid.uuid4()}", str(uuid.uuid4())
+    season_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    monkeypatch.setattr(settings, "DEBUG_SKIP_SCAN_VALIDATION", False)
+    async with async_session_factory() as db:
+        assert (await db.execute(select(Season.id).where(Season.is_active.is_(True)))).first() is None
+        db.add_all([
+            Season(id=season_id, name="Transfer batch test", is_active=True,
+                   start_date=now.date() - timedelta(days=1), end_date=now.date() + timedelta(days=1)),
+            Scanner(id=scanner_id, name="Synthetic scanner",
+                    api_key_hashed=bcrypt.hashpw(scanner_key.encode(), bcrypt.gensalt(4)).decode()),
+        ])
+        for member_id, serial in zip(ids, serials, strict=True):
+            db.add(Member(id=member_id, member_number=member_id.hex[:12], role=MemberRole.admin,
+                          email_hash=hash_email(f"{member_id}@example.test"),
+                          password_hashed=bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode(),
+                          pass_serial=serial, totp_secret_encrypted=await pgp_encrypt(db, secret)))
+        await db.commit()
+
+    events = [
+        {"event_id": str(uuid.uuid4()), "serial": str(serial), "method": "nfc", "action": "checkin",
+         "nfc_payload": generate_nfc_payload(str(serial), secret),
+         "timestamp": (now - timedelta(minutes=1)).isoformat()}
+        for serial in reversed(serials)
+    ]
+    first_applied = asyncio.Event()
+    release = asyncio.Event()
+    transfer_pid = asyncio.Queue()
+    apply_event = scanner_router._apply_offline_event
+    lock_members = member_router._lock_admin_member_mutation
+
+    async def pause_batch(db, scanner, serial, event):
+        await apply_event(db, scanner, serial, event)
+        if serial == str(serials[1]):
+            first_applied.set()
+            await release.wait()
+
+    async def observe_transfer(db, request, actor_id, member_id):
+        await transfer_pid.put(await db.scalar(text("SELECT pg_backend_pid()")))
+        return await lock_members(db, request, actor_id, member_id)
+
+    monkeypatch.setattr(scanner_router, "_apply_offline_event", pause_batch)
+    monkeypatch.setattr(member_router, "_lock_admin_member_mutation", observe_transfer)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False, client=("192.0.2.52", 12345))
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="https://testserver",
+                                     headers={"X-Meridian-Auth-Version": "2"}) as client:
+            login = await client.post("/auth/login?client=admin", json={
+                "email": f"{admin_id}@example.test", "password": password,
+            })
+            assert login.status_code == 200, login.text
+            headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+            scanner_headers = {"X-Scanner-Key": scanner_key}
+            batch = asyncio.create_task(client.post("/scanner/flush-queue/v2", headers=scanner_headers,
+                                                    json={"events": events}))
+            transfer = None
+            try:
+                await asyncio.wait_for(first_applied.wait(), 10)
+                transfer = asyncio.create_task(client.post(f"/members/{target_id}/transfer-pass", headers=headers))
+                pid = await asyncio.wait_for(transfer_pid.get(), 10)
+                # Observe an actual PostgreSQL lock wait before releasing the batch.
+                async with async_session_factory() as db:
+                    async with asyncio.timeout(5):
+                        while not await db.scalar(text("SELECT cardinality(pg_blocking_pids(:pid))"), {"pid": pid}):
+                            await asyncio.sleep(0.025)
+            finally:
+                release.set()
+                tasks = [batch] if transfer is None else [batch, transfer]
+                results = await asyncio.wait_for(asyncio.gather(*tasks), 10)
+            batch_response, transfer_response = results
+            assert batch_response.status_code == 200, batch_response.text
+            assert batch_response.json()["acknowledged_event_ids"] == [event["event_id"] for event in events]
+            assert batch_response.json()["errors"] == []
+            assert transfer_response.status_code == 204, transfer_response.text
+            repeated = await client.post("/scanner/flush-queue/v2", headers=scanner_headers, json={"events": events})
+            assert repeated.json()["acknowledged_event_ids"] == [event["event_id"] for event in events]
+            assert repeated.json()["processed"] == 0
+        async with async_session_factory() as db:
+            assert (await db.get(Member, target_id)).pass_serial != serials[1]
+            assert (await db.get(Member, admin_id)).pass_serial == serials[0]
+            assert len((await db.scalars(select(Session).where(Session.member_id.in_(ids)))).all()) == 2
+    finally:
+        async with async_session_factory() as db:
+            await db.execute(delete(AdminEvent).where(or_(AdminEvent.actor_id.in_(ids), AdminEvent.target_id.in_(ids),
+                                                          AdminEvent.detail["scanner_id"].astext == scanner_id)))
+            await db.execute(delete(Session).where(Session.member_id.in_(ids)))
+            await db.execute(delete(OfflineEventReceipt).where(OfflineEventReceipt.scanner_id == scanner_id))
+            await db.execute(delete(Member).where(Member.id.in_(ids)))
+            await db.execute(delete(Scanner).where(Scanner.id == scanner_id))
+            await db.execute(delete(Season).where(Season.id == season_id))
+            await db.commit()
+        await redis.delete(f"scanner_auth:{hashlib.sha256(scanner_key.encode()).hexdigest()}")
         await redis.aclose()
         await engine.dispose()

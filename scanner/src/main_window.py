@@ -460,6 +460,7 @@ class MainWindow(QWidget):
         A QTimer poll (every 50 ms) picks up the result and updates the UI
         on the main thread once the future completes.
         """
+        scanned_at = datetime.now(timezone.utc)
         # Show a "processing" state immediately
         self._idle_label.setText("Processing…")
         self._idle_sub.setText("")
@@ -477,7 +478,7 @@ class MainWindow(QWidget):
             try:
                 result_type, payload, action = future.result()
             except Exception as exc:
-                self._handle_scan_error(exc, serial, method, nfc_payload, totp_code, selfie_b64, "auto")
+                self._handle_scan_error(exc, serial, method, nfc_payload, totp_code, selfie_b64, "auto", scanned_at)
                 QTimer.singleShot(SUCCESS_DISPLAY_MS, self._return_to_idle)
                 return
 
@@ -493,7 +494,7 @@ class MainWindow(QWidget):
                 self._show_success(name, f"Checked Out  \u2022  {dur} min")
                 self._event_log.add_event(f"\u2714  {name} out ({dur}m)", success=True)
             elif result_type == "error":
-                self._handle_scan_error(payload, serial, method, nfc_payload, totp_code, selfie_b64, action)
+                self._handle_scan_error(payload, serial, method, nfc_payload, totp_code, selfie_b64, action, scanned_at)
 
             QTimer.singleShot(SUCCESS_DISPLAY_MS, self._return_to_idle)
 
@@ -518,7 +519,7 @@ class MainWindow(QWidget):
             # this scan is a check-in or checkout. Resolve that from cached state.
             return ("error", exc, "auto")
 
-    def _handle_scan_error(self, err, serial, method, nfc_payload, totp_code, selfie_b64, action) -> None:
+    def _handle_scan_error(self, err, serial, method, nfc_payload, totp_code, selfie_b64, action, scanned_at) -> None:
         err_text = str(err)
 
         # ApiError means the backend replied; other exceptions are treated as a
@@ -550,7 +551,7 @@ class MainWindow(QWidget):
                 "serial": serial, "nfc_payload": nfc_payload,
                 "totp_code": totp_code, "method": method,
                 "selfie_base64": selfie_b64, "action": action,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": scanned_at.isoformat(),
             })
         except OfflineQueueFullError:
             self._show_error("Offline queue full. Scan not saved. Contact an admin to reconnect.")

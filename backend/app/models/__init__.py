@@ -5,6 +5,7 @@ from .season import Season
 from .member import Member, MemberRole, DevicePlatform
 from .scanner import Scanner
 from .offline_event import OfflineEventReceipt
+from .qr_replay import QRReplay, QRReplayEpoch
 from .auth_session import AuthSession
 from .session import Session, CheckInMethod, CheckOutMethod, SessionStatus
 from .hour_warning import HourWarning, WarningType
@@ -21,6 +22,8 @@ __all__ = [
     "DevicePlatform",
     "Scanner",
     "OfflineEventReceipt",
+    "QRReplay",
+    "QRReplayEpoch",
     "AuthSession",
     "Session",
     "CheckInMethod",

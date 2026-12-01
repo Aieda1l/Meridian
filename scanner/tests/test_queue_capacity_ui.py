@@ -1,4 +1,5 @@
 import pytest
+from datetime import datetime, timezone
 from PyQt6.QtWidgets import QApplication
 
 from scanner.src import offline
@@ -35,7 +36,7 @@ def test_full_queue_keeps_cached_attendance_state(app, tmp_path, monkeypatch, ac
 
         window._handle_scan_error(
             RuntimeError("synthetic connectivity failure"),
-            "synthetic-member", "nfc", None, None, None, action,
+            "synthetic-member", "nfc", None, None, None, action, datetime.now(timezone.utc),
         )
 
         assert ("synthetic-member" in window._offline_open_serials) is initially_open

@@ -82,6 +82,11 @@ async def test_offline_acknowledgement_and_retry(monkeypatch):
             async def flush(events, path="/scanner/flush-queue/v2"):
                 return await client.post(path, json={"events": events})
 
+            for invalid in (None, "frcattend://checkin?serial=other&payload=" + "0" * 64):
+                unsigned = dict(event(1, "checkin", 50), nfc_payload=invalid)
+                rejected = (await flush([unsigned])).json()
+                assert rejected["acknowledged_event_ids"] == [] and rejected["errors"]
+
             checkin = event(0, "checkin", 60)
             checkout = event(0, "checkout", 30)
             invalid_order = event(1, "checkout", 45)
