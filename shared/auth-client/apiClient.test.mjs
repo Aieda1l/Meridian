@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createApiClient, sameSession, withAuthLock } from './apiClient.ts';
+import { authStorageKeys, createApiClient, sameSession, withAuthLock } from './apiClient.ts';
 
 const tokenKey = 'test-access';
 const userKey = 'test-user';
@@ -98,6 +98,55 @@ test('rejected refresh clears session and cache', async (t) => {
   assert.equal(storage.getItem(tokenKey), null);
   assert.equal(storage.getItem(userKey), null);
   assert.equal(window.location.href, '/admin/login');
+});
+
+test('versioned storage keys isolate both clients from cached pre-upgrade bundles', () => {
+  assert.deepEqual(authStorageKeys('admin'), { tokenKey: 'meridian_admin_access_v2', userKey: 'meridian_admin_user_v2' });
+  assert.deepEqual(authStorageKeys('member'), { tokenKey: 'meridian_member_access_v2', userKey: 'meridian_member_user_v2' });
+});
+
+for (const endpoint of ['refresh', 'logout']) {
+  test(`${endpoint} conflict clears only the initiating credentials`, async (t) => {
+    const { apiFetch, authLock, storage } = setup(t, async (url, options) => {
+      if (!url.includes('/auth/')) return new Response(null, { status: 401 });
+      assert.equal(new Headers(options.headers).get('X-Meridian-Auth-Version'), '2');
+      return Response.json({ detail: 'Session changed' }, { status: 409 });
+    });
+    const request = endpoint === 'logout'
+      ? authLock(() => apiFetch('/auth/logout?client=admin', { method: 'POST' }))
+      : apiFetch('/protected');
+    await assert.rejects(request, /Session changed/);
+    assert.equal(storage.getItem(tokenKey), null);
+    assert.equal(storage.getItem(userKey), null);
+    assert.equal(window.location.href, '/admin/login');
+  });
+
+  test(`${endpoint} conflict preserves a replacement token and cache`, async (t) => {
+    const replacement = token('session-two', 1);
+    const { apiFetch, authLock, storage } = setup(t, async (url) => {
+      if (!url.includes('/auth/')) return new Response(null, { status: 401 });
+      localStorage.setItem(tokenKey, replacement);
+      localStorage.setItem(userKey, 'replacement-user');
+      return Response.json({ detail: 'Session changed' }, { status: 409 });
+    });
+    const request = endpoint === 'logout'
+      ? authLock(() => apiFetch('/auth/logout?client=admin', { method: 'POST' }))
+      : apiFetch('/protected');
+    await assert.rejects(request, /Session changed/);
+    assert.equal(storage.getItem(tokenKey), replacement);
+    assert.equal(storage.getItem(userKey), 'replacement-user');
+    assert.equal(window.location.href, '');
+  });
+}
+
+test('ordinary API conflicts preserve credentials', async (t) => {
+  const { apiFetch, storage } = setup(t, async (_url, options) => {
+    assert.equal(options.headers.has('X-Meridian-Auth-Version'), false);
+    return Response.json({ detail: 'Duplicate' }, { status: 409 });
+  });
+  await assert.rejects(apiFetch('/protected'), /Duplicate/);
+  assert.equal(storage.getItem(tokenKey), first);
+  assert.equal(storage.getItem(userKey), 'cached-user');
 });
 
 test('a request from an old session never retries using a replacement account', async (t) => {

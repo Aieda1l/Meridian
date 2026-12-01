@@ -57,9 +57,10 @@ def verify_password(plain: str, hashed: str) -> bool:
 # ---------------------------------------------------------------------------
 
 def _session_signing_key() -> bytes:
-    # Separate session-aware JWTs from the legacy stateless JWT namespace.
-    # A rollback must not make tokens issued by this backend valid again.
-    return hmac.digest(settings.JWT_SECRET.encode(), b"meridian/auth-session/v1", "sha256")
+    # HKDF-SHA256 separates JWT signing from the existing email HMAC.
+    # The extract step also prevents overlap with arbitrary email inputs.
+    prk = hmac.digest(b"meridian/auth-session/extract/v2", settings.JWT_SECRET.encode(), "sha256")
+    return hmac.digest(prk, b"meridian/auth-session/signing/v2\x01", "sha256")
 
 
 def create_access_token(subject: str, role: str, extra: dict | None = None) -> str:
@@ -252,6 +253,12 @@ async def get_refresh_token_payload(
     return payload
 
 
+def require_auth_version(request: Request) -> None:
+    """Reject old clients before they can change versioned credentials."""
+    if request.headers.get("X-Meridian-Auth-Version") != "2":
+        raise HTTPException(status_code=403, detail="Update Meridian to sign in or out")
+
+
 def _refresh_cookie_name(client: str) -> str:
     """Return the cookie name for the given client."""
-    return "refresh_token_admin" if client == "admin" else "refresh_token"
+    return "meridian_refresh_admin_v2" if client == "admin" else "meridian_refresh_member_v2"

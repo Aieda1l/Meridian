@@ -1,5 +1,9 @@
 type Client = 'admin' | 'member';
 
+export function authStorageKeys(client: Client) {
+  return { tokenKey: `meridian_${client}_access_v2`, userKey: `meridian_${client}_user_v2` };
+}
+
 const nativeQueues = new Map<string, Promise<unknown>>();
 
 /** Serialize credential-changing requests in this origin, including other tabs. */
@@ -69,9 +73,9 @@ export function createApiClient(base: string, client: Client, tokenKey: string, 
 
       const res = await fetch(`${base}/auth/refresh?client=${client}`, {
         method: 'POST', credentials: 'include',
-        headers: { Authorization: `Bearer ${current}` },
+        headers: { Authorization: `Bearer ${current}`, 'X-Meridian-Auth-Version': '2' },
       });
-      if (res.status === 401 || res.status === 403) invalidate(current);
+      if (res.status === 401 || res.status === 403 || res.status === 409) invalidate(current);
       if (!res.ok) throw await responseError(res);
 
       const { access_token } = await res.json();
@@ -91,6 +95,7 @@ export function createApiClient(base: string, client: Client, tokenKey: string, 
     if (!login && !sameSession(documentToken, token)) throw new Error('Session changed');
     function request(accessToken: string | null) {
       const headers = new Headers(options.headers);
+      if (authEndpoint) headers.set('X-Meridian-Auth-Version', '2');
       if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
         headers.set('Content-Type', 'application/json');
       }
@@ -99,6 +104,9 @@ export function createApiClient(base: string, client: Client, tokenKey: string, 
     }
 
     let res = await request(token);
+    // The provider already holds the credential lock for logout. Never clear
+    // a replacement token written while this request was pending.
+    if (token && authEndpoint && !login && res.status === 409) invalidate(token);
     if (res.status === 401 && token && !authEndpoint) {
       const refreshed = await refresh(token);
       if (localStorage.getItem(tokenKey) !== refreshed) throw new Error('Session changed');

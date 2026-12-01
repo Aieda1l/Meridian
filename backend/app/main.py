@@ -81,7 +81,7 @@ if settings.CORS_ORIGINS:
         allow_origins=settings.cors_origins_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Scanner-Key", "X-Cron-Secret"],
+        allow_headers=["Authorization", "Content-Type", "X-Scanner-Key", "X-Cron-Secret", "X-Meridian-Auth-Version"],
     )
 
 

@@ -1,8 +1,11 @@
-import { createApiClient } from '../../../shared/auth-client/apiClient';
+import { authStorageKeys, createApiClient } from '../../../shared/auth-client/apiClient';
 
 const API_BASE = import.meta.env.VITE_API_URL || '';
 
-export const { apiFetch, apiRequest, authLock } = createApiClient(API_BASE, 'admin', 'admin_access_token', 'meridian_admin_user', '/admin/login');
+export const { tokenKey, userKey } = authStorageKeys('admin');
+localStorage.removeItem('admin_access_token');
+localStorage.removeItem('meridian_admin_user');
+export const { apiFetch, apiRequest, authLock } = createApiClient(API_BASE, 'admin', tokenKey, userKey, '/admin/login');
 
 // Convenience helpers
 

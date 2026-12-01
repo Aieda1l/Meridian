@@ -112,6 +112,7 @@ class ApiClient:
         """
         resp = self._client.post(
             f"{self.base_url}/auth/login",
+            headers={"X-Meridian-Auth-Version": "2"},
             json={"email": email, "password": password},
         )
         _raise_for_status(resp)

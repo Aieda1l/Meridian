@@ -31,6 +31,7 @@ from app.core.security import (
     get_refresh_token_payload,
     hash_password,
     require_admin,
+    require_auth_version,
     require_matching_access_session,
     token_uuid,
     verify_password,
@@ -53,7 +54,7 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 # POST /auth/login
 # ---------------------------------------------------------------------------
 
-@router.post("/login", response_model=TokenResponse)
+@router.post("/login", response_model=TokenResponse, dependencies=[Depends(require_auth_version)])
 @limiter.limit("10/minute")
 async def login(
     request: Request,
@@ -167,7 +168,7 @@ async def login(
 # POST /auth/refresh
 # ---------------------------------------------------------------------------
 
-@router.post("/refresh", response_model=TokenResponse)
+@router.post("/refresh", response_model=TokenResponse, dependencies=[Depends(require_auth_version)])
 @limiter.limit("10/minute")
 async def refresh(
     request: Request,
@@ -224,7 +225,7 @@ async def refresh(
 # POST /auth/logout
 # ---------------------------------------------------------------------------
 
-@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_auth_version)])
 async def logout(
     request: Request,
     response: Response,

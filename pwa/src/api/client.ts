@@ -1,10 +1,13 @@
-import { createApiClient } from '../../../shared/auth-client/apiClient';
+import { authStorageKeys, createApiClient } from '../../../shared/auth-client/apiClient';
 import { Capacitor } from '@capacitor/core';
 
 const API_BASE = import.meta.env.VITE_API_URL || '';
 
+export const { tokenKey, userKey } = authStorageKeys('member');
+localStorage.removeItem('access_token');
+localStorage.removeItem('meridian_user');
 export const { apiFetch, apiRequest, authLock } = createApiClient(
-  API_BASE, 'member', 'access_token', 'meridian_user', '/login', Capacitor.isNativePlatform(),
+  API_BASE, 'member', tokenKey, userKey, '/login', Capacitor.isNativePlatform(),
 );
 
 // Notifications

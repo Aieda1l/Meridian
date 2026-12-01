@@ -1,12 +1,16 @@
 """Session lifecycle regressions against disposable PostgreSQL."""
 
 import asyncio
+import hashlib
+import hmac
 import os
 import uuid
 
 import bcrypt
 import httpx
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from jose import JWTError, jwt
 from sqlalchemy import delete, select
 from sqlalchemy.engine import make_url
@@ -14,13 +18,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import async_session_factory, engine
-from app.core.security import create_access_token, hash_email
+from app.core.security import _session_signing_key, create_access_token, hash_email
 from app.models import AdminEvent, Member, MemberRole
 
 pytestmark = pytest.mark.skipif(
     os.getenv("MERIDIAN_TEST_INTEGRATION") != "1",
     reason="requires disposable PostgreSQL",
 )
+
+
+def test_session_signing_key_is_domain_separated():
+    expected = HKDF(
+        algorithm=hashes.SHA256(), length=32,
+        salt=b"meridian/auth-session/extract/v2",
+        info=b"meridian/auth-session/signing/v2",
+    ).derive(settings.JWT_SECRET.encode())
+    assert _session_signing_key() == expected
+    for value in ("meridian/auth-session/v1", "meridian/auth-session/extract/v2", "meridian/auth-session/signing/v2", " Test@Example.Test "):
+        legacy_hash = hmac.digest(settings.JWT_SECRET.encode(), value.strip().lower().encode(), hashlib.sha256)
+        assert hash_email(value) == legacy_hash.hex()
+        assert expected != legacy_hash
 
 
 @pytest.mark.asyncio
@@ -44,22 +61,37 @@ async def test_refresh_rotation_and_logout():
 
     transport = httpx.ASGITransport(app=app)
     try:
-        async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="https://testserver", headers={"X-Meridian-Auth-Version": "2"}) as client:
             login = await client.post("/auth/login", json={"email": email, "password": password})
             assert login.status_code == 200
-            original = client.cookies.get("refresh_token")
+            original = client.cookies.get("meridian_refresh_member_v2")
             assert original
             access = login.json()["access_token"]
 
+            # A cached pre-upgrade bundle cannot obtain or clear versioned credentials,
+            # even though its browser automatically sends the new cookie.
+            async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as legacy:
+                cookie = {"Cookie": f"meridian_refresh_member_v2={original}"}
+                for path in ("/auth/refresh", "/auth/logout?client=member"):
+                    rejected = await legacy.post(path, headers=cookie)
+                    assert rejected.status_code == 403
+                    assert "set-cookie" not in rejected.headers
+                rejected = await legacy.post("/auth/login", headers=cookie, json={"email": email, "password": password})
+                assert rejected.status_code == 403
+                assert "set-cookie" not in rejected.headers
+                assert (await legacy.get(f"/members/{member_id}", headers={"Authorization": f"Bearer {access}"})).status_code == 200
+                rejected = await legacy.post("/auth/refresh", headers={"X-Meridian-Auth-Version": "2", "Cookie": f"refresh_token={original}"})
+                assert rejected.status_code == 401
+
             async def refresh(token):
-                async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as peer:
-                    return await peer.post("/auth/refresh", headers={"Cookie": f"refresh_token={token}"})
+                async with httpx.AsyncClient(transport=transport, base_url="https://testserver", headers={"X-Meridian-Auth-Version": "2"}) as peer:
+                    return await peer.post("/auth/refresh", headers={"Cookie": f"meridian_refresh_member_v2={token}"})
 
             rotations = await asyncio.gather(refresh(original), refresh(original))
             assert sorted(response.status_code for response in rotations) == [200, 401]
             current = next(response for response in rotations if response.status_code == 200)
             assert (await refresh(original)).status_code == 401
-            rotated = current.cookies.get("refresh_token")
+            rotated = current.cookies.get("meridian_refresh_member_v2")
             assert rotated and rotated != original
             new_access = current.json()["access_token"]
 
@@ -75,8 +107,8 @@ async def test_refresh_rotation_and_logout():
                 with pytest.raises(JWTError):
                     jwt.decode(issued, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
 
-            async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as stale:
-                old_cookie = {"Cookie": f"refresh_token={original}"}
+            async with httpx.AsyncClient(transport=transport, base_url="https://testserver", headers={"X-Meridian-Auth-Version": "2"}) as stale:
+                old_cookie = {"Cookie": f"meridian_refresh_member_v2={original}"}
                 assert (await stale.post("/auth/logout?client=member", headers=old_cookie)).status_code == 204
                 assert await member_status(new_access) == 200
 
@@ -139,9 +171,9 @@ async def test_member_revocation_commit_and_concurrency(monkeypatch):
 
     try:
         async with (
-            httpx.AsyncClient(transport=transport, base_url="https://testserver") as member,
-            httpx.AsyncClient(transport=transport, base_url="https://testserver") as admin,
-            httpx.AsyncClient(transport=transport, base_url="https://testserver") as peer,
+            httpx.AsyncClient(transport=transport, base_url="https://testserver", headers={"X-Meridian-Auth-Version": "2"}) as member,
+            httpx.AsyncClient(transport=transport, base_url="https://testserver", headers={"X-Meridian-Auth-Version": "2"}) as admin,
+            httpx.AsyncClient(transport=transport, base_url="https://testserver", headers={"X-Meridian-Auth-Version": "2"}) as peer,
         ):
             member_headers = bearer(await member.post("/auth/login?client=admin", json=credentials(member_id)))
             admin_headers = bearer(await admin.post("/auth/login?client=admin", json=credentials(admin_id)))
@@ -213,21 +245,21 @@ async def test_client_isolation_and_role_revocation():
     transport = httpx.ASGITransport(app=app, client=("192.0.2.10", 12345))
     try:
         async with (
-            httpx.AsyncClient(transport=transport, base_url="https://testserver") as client,
-            httpx.AsyncClient(transport=transport, base_url="https://testserver") as admin,
+            httpx.AsyncClient(transport=transport, base_url="https://testserver", headers={"X-Meridian-Auth-Version": "2"}) as client,
+            httpx.AsyncClient(transport=transport, base_url="https://testserver", headers={"X-Meridian-Auth-Version": "2"}) as admin,
         ):
             member_access = bearer(await client.post("/auth/login?client=member", json=credentials(mentor_id)))
             admin_access = bearer(await client.post("/auth/login?client=admin", json=credentials(mentor_id)))
-            member_cookie = client.cookies.get("refresh_token")
-            admin_cookie = client.cookies.get("refresh_token_admin")
+            member_cookie = client.cookies.get("meridian_refresh_member_v2")
+            admin_cookie = client.cookies.get("meridian_refresh_admin_v2")
             assert member_cookie and admin_cookie and member_cookie != admin_cookie
 
-            wrong_cookie = await admin.post("/auth/refresh?client=admin", headers={"Cookie": f"refresh_token_admin={member_cookie}"})
+            wrong_cookie = await admin.post("/auth/refresh?client=admin", headers={"Cookie": f"meridian_refresh_admin_v2={member_cookie}"})
             assert wrong_cookie.status_code == 401
             assert (await client.post("/auth/refresh?client=admin")).status_code == 200
             assert (await client.post("/auth/logout?client=admin")).status_code == 204
-            assert client.cookies.get("refresh_token_admin") is None
-            assert client.cookies.get("refresh_token") == member_cookie
+            assert client.cookies.get("meridian_refresh_admin_v2") is None
+            assert client.cookies.get("meridian_refresh_member_v2") == member_cookie
             assert (await client.get(f"/members/{mentor_id}", headers=admin_access)).status_code == 401
             assert (await client.get(f"/members/{mentor_id}", headers=member_access)).status_code == 200
 
@@ -246,10 +278,10 @@ async def test_client_isolation_and_role_revocation():
 
             new_member = bearer(await client.post("/auth/login?client=member", json=credentials(mentor_id)))
             replacement = bearer(await client.post("/auth/login?client=member", json=credentials(mentor_id)))
-            replacement_cookie = client.cookies.get("refresh_token")
+            replacement_cookie = client.cookies.get("meridian_refresh_member_v2")
             assert (await client.post("/auth/refresh?client=member", headers=new_member)).status_code == 409
             assert (await client.post("/auth/logout?client=member", headers=new_member)).status_code == 409
-            assert client.cookies.get("refresh_token") == replacement_cookie
+            assert client.cookies.get("meridian_refresh_member_v2") == replacement_cookie
             assert (await client.get(f"/members/{mentor_id}", headers=new_member)).status_code == 401
             assert (await client.get(f"/members/{mentor_id}", headers=replacement)).status_code == 200
             for active in (False, True):
@@ -288,8 +320,8 @@ async def test_logout_commit_and_refresh_race(monkeypatch):
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False, client=("192.0.2.30", 12345))
     try:
         async with (
-            httpx.AsyncClient(transport=transport, base_url="https://testserver") as client,
-            httpx.AsyncClient(transport=transport, base_url="https://testserver") as peer,
+            httpx.AsyncClient(transport=transport, base_url="https://testserver", headers={"X-Meridian-Auth-Version": "2"}) as client,
+            httpx.AsyncClient(transport=transport, base_url="https://testserver", headers={"X-Meridian-Auth-Version": "2"}) as peer,
         ):
             login = await client.post("/auth/login?client=admin", json={"email": email, "password": password})
             assert login.status_code == 200
@@ -302,7 +334,7 @@ async def test_logout_commit_and_refresh_race(monkeypatch):
             rotated = await client.post("/auth/refresh?client=admin", headers=expired_headers)
             assert rotated.status_code == 200
             access_headers = {"Authorization": f"Bearer {rotated.json()['access_token']}"}
-            cookie = client.cookies.get("refresh_token_admin")
+            cookie = client.cookies.get("meridian_refresh_admin_v2")
             assert cookie
 
             async def fail_commit(_session):
@@ -312,7 +344,7 @@ async def test_logout_commit_and_refresh_race(monkeypatch):
                 patch.setattr(AsyncSession, "commit", fail_commit)
                 failed = await client.post("/auth/logout?client=admin", headers=access_headers)
             assert failed.status_code == 500
-            assert client.cookies.get("refresh_token_admin") == cookie
+            assert client.cookies.get("meridian_refresh_admin_v2") == cookie
             assert (await client.get(path, headers=access_headers)).status_code == 200
 
             # An expired bearer alone must not authorize session revocation.
@@ -328,12 +360,12 @@ async def test_logout_commit_and_refresh_race(monkeypatch):
                     assert login.status_code == 200
                     access = login.json()["access_token"]
                     access_headers = {"Authorization": f"Bearer {access}"}
-                    cookie = client.cookies.get("refresh_token_admin")
+                    cookie = client.cookies.get("meridian_refresh_admin_v2")
                     assert cookie
                     payload = decode_token(access)
                     expired = create_access_token(str(member_id), "mentor", extra={"sid": payload["sid"], "exp": 1})
                     expired_headers = {"Authorization": f"Bearer {expired}"}
-                captured_headers = {**expired_headers, "Cookie": f"refresh_token_admin={cookie}"}
+                captured_headers = {**expired_headers, "Cookie": f"meridian_refresh_admin_v2={cookie}"}
                 if order == "refresh-first":
                     refresh = await peer.post("/auth/refresh?client=admin", headers=captured_headers)
                     assert refresh.status_code == 200
