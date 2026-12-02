@@ -15,7 +15,8 @@ import hashlib
 import hmac
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from email.utils import format_datetime, parsedate_to_datetime
 
 import bcrypt
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
@@ -278,7 +279,7 @@ async def apple_get_latest_pass(
 ):
     """Return the latest .pkpass file for the given serial.
 
-    Supports If-Modified-Since header; returns 304 if unchanged.
+    Supports If-None-Match and If-Modified-Since conditional requests.
     """
     _require_apple_pass_type(pass_type_id)
     member = await _get_member_by_serial(db, serial_number)
@@ -287,16 +288,28 @@ async def apple_get_latest_pass(
 
     _verify_apple_auth(request, member)
 
-    # Check If-Modified-Since
+    # HTTP dates have only second precision. A weak ETag retains the full
+    # member revision so ETag-aware clients can distinguish same-second updates.
+    revision = hashlib.sha256(f"{member.pass_serial}:{member.updated_at.isoformat()}".encode()).hexdigest()
+    etag = f'W/"{revision}"'
+    headers = {
+        "Cache-Control": "no-store",
+        "Last-Modified": format_datetime(member.updated_at.astimezone(UTC), usegmt=True),
+        "ETag": etag,
+    }
+    if_none_match = request.headers.get("If-None-Match")
     if_modified_since = request.headers.get("If-Modified-Since")
-    if if_modified_since and member.updated_at:
+    if if_none_match is not None:
+        if any(tag.strip().removeprefix("W/") in {"*", etag.removeprefix("W/")}
+               for tag in if_none_match.split(",")):
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+    elif if_modified_since:
         try:
-            client_date = datetime.strptime(if_modified_since, "%a, %d %b %Y %H:%M:%S %Z").replace(
-                tzinfo=timezone.utc
-            )
-            if member.updated_at <= client_date:
-                return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"Cache-Control": "no-store"})
-        except ValueError:
+            client_date = parsedate_to_datetime(if_modified_since)
+            last_modified = member.updated_at.astimezone(UTC).replace(microsecond=0)
+            if client_date.tzinfo is not None and last_modified <= client_date.astimezone(UTC):
+                return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+        except (TypeError, ValueError, OverflowError):
             pass  # Ignore malformed date headers
 
     pkpass_bytes = await _generate_pkpass_for_member(db, member)
@@ -307,8 +320,7 @@ async def apple_get_latest_pass(
         media_type="application/vnd.apple.pkpass",
         headers={
             "Content-Disposition": f'attachment; filename="{serial_number}.pkpass"',
-            "Last-Modified": member.updated_at.astimezone(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT"),
-            "Cache-Control": "no-store",
+            **headers,
         },
     )
 
@@ -359,7 +371,7 @@ async def apple_list_updated_passes(
 
     return SerialListResponse(
         serialNumbers=serials,
-        lastUpdated=last_updated.isoformat() if last_updated else datetime.now(timezone.utc).isoformat(),
+        lastUpdated=last_updated.isoformat() if last_updated else datetime.now(UTC).isoformat(),
     )
 
 

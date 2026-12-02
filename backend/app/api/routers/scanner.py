@@ -11,7 +11,7 @@ import hmac
 import json
 import logging
 import uuid
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
@@ -175,7 +175,7 @@ async def scanner_checkin(
         )
 
     season = await get_active_season(db)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     new_session = Session(
         member_id=member.id,
@@ -258,7 +258,7 @@ async def scanner_checkout(
             detail="No open session found for this member",
         )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     close_session(open_session, CheckOutMethod(body.method), now)
 
@@ -371,7 +371,7 @@ async def scanner_heartbeat(
     scanner: Scanner = Depends(get_current_scanner),
 ):
     """Accept a scanner heartbeat and report whether the cache is stale."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     scanner.last_seen_at = now
     await db.flush()
 
@@ -408,6 +408,13 @@ async def scanner_flush_queue(
     if len(set(event_ids)) != len(event_ids):
         raise HTTPException(422, "Offline event IDs must be unique within a batch")
 
+    # Serialize batches for this scanner without taking a scanner row write
+    # lock. Cache invalidation must be able to update that row while a batch
+    # waits for an attendance session held by another transaction.
+    await db.execute(select(func.pg_advisory_xact_lock(
+        func.hashtextextended(f"meridian:offline-receipts:{scanner_id}", 0),
+    )))
+
     # Acquire member locks in the same order as administrative mutations,
     # independent of the chronological order in which events must be applied.
     serials = set()
@@ -423,10 +430,6 @@ async def scanner_flush_queue(
             ).order_by(Member.id).with_for_update(key_share=True)
         )).scalars()
     }
-    # Serialize receipt insertion for overlapping batches from the same kiosk,
-    # after acquiring member locks (the order used by online scans/transfer).
-    await db.execute(select(Scanner.id).where(Scanner.id == scanner_id).with_for_update(key_share=True))
-
     for idx, event in enumerate(body.events):
         serial = event.serial
         try:

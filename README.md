@@ -185,6 +185,8 @@ Apple registration listings are scoped to the registered device and configured p
 
 Rolling back to an older backend disables these protections. Keep scanner and Wallet traffic stopped during rollback and preserve the newer schema where possible. Downgrading 009 removes Apple device scopes, and downgrading 010 discards durable QR history. Re-upgrading 010 establishes a new cutover window, leaving older unacknowledged QR events pending. Do not replay pending events through an older backend.
 
+Apple pass downloads include a full-precision revision ETag for conditional requests. Clients sending only the second-precision If-Modified-Since date cannot distinguish updates made within the same second; clients using ETags can distinguish those member revisions. Verify the conditional-request behavior with physical Apple Wallet during release testing.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

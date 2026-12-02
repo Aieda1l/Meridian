@@ -8,9 +8,9 @@ import time
 
 import cv2
 import numpy as np
-from pyzbar import pyzbar
 from PyQt6.QtCore import QThread, pyqtSignal
 from PyQt6.QtGui import QImage
+from pyzbar import pyzbar
 
 
 class QrReaderThread(QThread):
@@ -38,6 +38,16 @@ class QrReaderThread(QThread):
         self._lock = threading.Lock()
         self._webcam_index = webcam_index
         self._selfie_enabled = selfie_enabled
+        self._attendance_qr_present = False
+
+    def _should_emit_qr(self, _uri: str) -> bool:
+        if self._attendance_qr_present:
+            return False
+        self._attendance_qr_present = True
+        return True
+
+    def _reset_qr_presence(self) -> None:
+        self._attendance_qr_present = False
 
     def run(self) -> None:
         cap = cv2.VideoCapture(self._webcam_index)
@@ -75,9 +85,13 @@ class QrReaderThread(QThread):
                 small = frame
 
             decoded = pyzbar.decode(small)
+            attendance_qr_seen = False
             for obj in decoded:
                 qr_data = obj.data.decode("utf-8", errors="ignore")
                 if not qr_data.startswith("frcattend://"):
+                    continue
+                attendance_qr_seen = True
+                if not self._should_emit_qr(qr_data):
                     continue
 
                 # Highlight QR on the full-res frame (scale points back up)
@@ -100,6 +114,9 @@ class QrReaderThread(QThread):
                 with self._lock:
                     self._paused = True
                 break
+
+            if not attendance_qr_seen:
+                self._reset_qr_presence()
 
             # Emit preview at reduced rate to avoid saturating the GUI thread
             if frame_counter % self._PREVIEW_EVERY == 0:

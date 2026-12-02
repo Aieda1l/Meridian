@@ -1,5 +1,9 @@
+from datetime import UTC, datetime
+from threading import Event
+from time import monotonic
+
 import pytest
-from datetime import datetime, timezone
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from scanner.src import offline
@@ -36,7 +40,7 @@ def test_full_queue_keeps_cached_attendance_state(app, tmp_path, monkeypatch, ac
 
         window._handle_scan_error(
             RuntimeError("synthetic connectivity failure"),
-            "synthetic-member", "nfc", None, None, None, action, datetime.now(timezone.utc),
+            "synthetic-member", "nfc", None, None, None, action, datetime.now(UTC),
         )
 
         assert ("synthetic-member" in window._offline_open_serials) is initially_open
@@ -88,6 +92,58 @@ def test_flush_clears_only_explicitly_acknowledged_events(app, tmp_path, monkeyp
         expected = {"partial": pending[1:], "missing": pending, "unknown": pending, "all": []}
         assert remaining == expected[response_kind]
     finally:
+        window.hide()
+        window._scan_pool.shutdown()
+        window.api.close()
+        window.offline.close()
+        window.deleteLater()
+
+
+def test_offline_scans_apply_in_capture_order(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(MainWindow, "_start_threads", lambda self: None)
+    monkeypatch.setattr(MainWindow, "_start_timers", lambda self: None)
+    window = MainWindow(ScannerConfig(
+        scanner_id="SYNTHETIC", api_base_url="http://127.0.0.1:18999",
+        api_key="synthetic-test-key", offline_cache_path=str(tmp_path / "members.cache"),
+    ))
+    first_started = Event()
+    release_first = Event()
+    second_started = Event()
+    serial = "synthetic-member"
+
+    def scan_worker(_serial, _method, nfc_payload, _totp_code, _selfie):
+        if nfc_payload == "first":
+            first_started.set()
+            assert release_first.wait(5)
+        else:
+            second_started.set()
+        return "error", RuntimeError("synthetic connection failure"), "auto"
+
+    monkeypatch.setattr(window, "_scan_worker", scan_worker)
+    try:
+        window._cache_loaded = True
+        window._offline_members.add(serial)
+        window._do_scan(serial, "nfc", "first", None, None)
+        assert first_started.wait(2)
+        window._do_scan(serial, "nfc", "second", None, None)
+        QTest.qWait(100)
+        assert not second_started.is_set()
+        monkeypatch.setattr(window, "_open_settings_dialog", lambda: pytest.fail("Settings opened during active scan"))
+        window._open_settings()
+        assert not window.close()
+        release_first.set()
+        deadline = monotonic() + 5
+        while window._scan_active and monotonic() < deadline:
+            QTest.qWait(20)
+        assert not window._scan_active and second_started.is_set()
+        payloads = [entry["payload"] for entry in window.offline.get_pending_events()]
+        assert [entry["nfc_payload"] for entry in payloads] == ["first", "second"]
+        assert [entry["action"] for entry in payloads] == ["checkin", "checkout"]
+        assert payloads[0]["timestamp"] <= payloads[1]["timestamp"]
+        assert serial not in window._offline_open_serials
+    finally:
+        release_first.set()
+        window._scan_idle_timer.stop()
         window.hide()
         window._scan_pool.shutdown()
         window.api.close()

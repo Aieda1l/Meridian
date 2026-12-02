@@ -9,7 +9,8 @@ Three zones:
 from __future__ import annotations
 
 import concurrent.futures
-from datetime import datetime, timezone
+from collections import deque
+from datetime import UTC, datetime
 from functools import partial
 from urllib.parse import parse_qs, urlparse
 
@@ -52,8 +53,8 @@ from .shadows import (
     NEO_BASE,
     NEO_DISTANCE,
     NEO_RADIUS,
-    NEO_RADIUS_SM,
     NEO_RADIUS_LG,
+    NEO_RADIUS_SM,
     NEO_RADIUS_XL,
     paint_neo_inset,
     paint_neo_raised,
@@ -173,7 +174,13 @@ class MainWindow(QWidget):
         self._offline_members: set[str] = set()
         self._offline_open_serials: set[str] = set()
         self._load_offline_cache()
-        self._scan_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        self._scan_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self._pending_scans = deque()
+        self._scan_active = False
+        self._settings_open = False
+        self._scan_idle_timer = QTimer(self)
+        self._scan_idle_timer.setSingleShot(True)
+        self._scan_idle_timer.timeout.connect(self._return_to_idle)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -460,7 +467,19 @@ class MainWindow(QWidget):
         A QTimer poll (every 50 ms) picks up the result and updates the UI
         on the main thread once the future completes.
         """
-        scanned_at = datetime.now(timezone.utc)
+        if self._settings_open:
+            self._event_log.add_event("Settings open; scan again after closing", success=False)
+            return
+        self._pending_scans.append((serial, method, nfc_payload, totp_code, selfie_b64, datetime.now(UTC)))
+        if not self._scan_active:
+            self._start_next_scan()
+
+    def _start_next_scan(self) -> None:
+        """Process scans in capture order, including the cached-state update."""
+        serial, method, nfc_payload, totp_code, selfie_b64, scanned_at = self._pending_scans.popleft()
+        self._scan_active = True
+        self._scan_idle_timer.stop()
+        self._stack.setCurrentIndex(0)
         # Show a "processing" state immediately
         self._idle_label.setText("Processing…")
         self._idle_sub.setText("")
@@ -477,10 +496,8 @@ class MainWindow(QWidget):
                 return
             try:
                 result_type, payload, action = future.result()
-            except Exception as exc:
-                self._handle_scan_error(exc, serial, method, nfc_payload, totp_code, selfie_b64, "auto", scanned_at)
-                QTimer.singleShot(SUCCESS_DISPLAY_MS, self._return_to_idle)
-                return
+            except Exception as exc:  # noqa: BLE001 - contain unexpected worker failures at the GUI boundary
+                result_type, payload, action = "error", exc, "auto"
 
             if result_type == "checkin":
                 self._offline_open_serials.add(serial)
@@ -496,7 +513,11 @@ class MainWindow(QWidget):
             elif result_type == "error":
                 self._handle_scan_error(payload, serial, method, nfc_payload, totp_code, selfie_b64, action, scanned_at)
 
-            QTimer.singleShot(SUCCESS_DISPLAY_MS, self._return_to_idle)
+            self._scan_active = False
+            if self._pending_scans:
+                self._start_next_scan()
+            else:
+                self._scan_idle_timer.start(SUCCESS_DISPLAY_MS)
 
         QTimer.singleShot(50, _check_future)
 
@@ -679,6 +700,18 @@ class MainWindow(QWidget):
 
     def _open_settings(self) -> None:
         """Authenticate as admin via backend login before opening settings."""
+        if self._scan_active:
+            self._event_log.add_event("Scan processing; open settings after it finishes", success=False)
+            return
+        self._settings_open = True
+        self._scan_idle_timer.stop()
+        try:
+            self._open_settings_dialog()
+        finally:
+            self._settings_open = False
+            self._return_to_idle()
+
+    def _open_settings_dialog(self) -> None:
         login_dlg = AdminLoginDialog(self.api, self)
         if not login_dlg.exec() or not login_dlg.authenticated:
             if not login_dlg.authenticated and login_dlg.result():
@@ -696,12 +729,17 @@ class MainWindow(QWidget):
             self.api = ApiClient(self.config)
             self.offline = OfflineManager(self.config.offline_cache_path, self.config.api_key or "dev")
             self._load_offline_cache()
-            self._scan_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+            self._scan_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             self._start_threads()
 
     # ================================================================= Cleanup
 
     def closeEvent(self, event) -> None:
+        if self._scan_active:
+            self._event_log.add_event("Scan processing; close after it finishes", success=False)
+            event.ignore()
+            return
+        self._scan_idle_timer.stop()
         self._scan_pool.shutdown(wait=False)
         self._nfc_thread.stop()
         self._qr_thread.stop()
