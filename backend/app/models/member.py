@@ -66,6 +66,9 @@ class Member(TimestampMixin, Base):
     device_push_token: Mapped[Optional[str]] = mapped_column(
         String, nullable=True
     )
+    apple_device_id_hash: Mapped[Optional[str]] = mapped_column(
+        String(64), index=True, nullable=True
+    )
     device_platform: Mapped[DevicePlatform] = mapped_column(
         Enum(DevicePlatform, name="device_platform", create_constraint=True),
         nullable=False,

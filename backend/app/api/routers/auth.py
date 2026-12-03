@@ -91,7 +91,12 @@ async def login(
         )
 
     # Device binding — anti-cheat for student accounts
-    if body.device_fingerprint and authenticated_member.role == MemberRole.student:
+    if authenticated_member.role == MemberRole.student:
+        if not body.device_fingerprint or not body.device_fingerprint.strip():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="A device fingerprint is required for student login.",
+            )
         if authenticated_member.device_fingerprint is None:
             # First login: bind this device
             authenticated_member.device_fingerprint = body.device_fingerprint

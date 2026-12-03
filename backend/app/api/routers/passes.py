@@ -15,11 +15,12 @@ import hashlib
 import hmac
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from email.utils import format_datetime
 
 import bcrypt
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -42,12 +43,12 @@ router = APIRouter(prefix="/passes", tags=["passes"])
 # ---------------------------------------------------------------------------
 
 class DeviceRegistrationBody(BaseModel):
-    pushToken: str
+    pushToken: str = Field(min_length=1)
 
 
 class AndroidRegisterBody(BaseModel):
     member_id: uuid.UUID
-    push_token: str
+    push_token: str = Field(min_length=1)
 
 
 class SerialListResponse(BaseModel):
@@ -63,6 +64,15 @@ class AppleLogBody(BaseModel):
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _require_apple_pass_type(pass_type_id: str) -> None:
+    if not settings.APPLE_PASS_TYPE_ID or pass_type_id != settings.APPLE_PASS_TYPE_ID:
+        raise HTTPException(status_code=404, detail="Pass type not found")
+
+
+def _apple_device_hash(device_id: str) -> str:
+    return hashlib.sha256(device_id.encode()).hexdigest()
+
+
 async def _get_member_by_serial(
     db: AsyncSession, serial_number: str
 ) -> Member | None:
@@ -72,7 +82,8 @@ async def _get_member_by_serial(
     except ValueError:
         return None
     result = await db.execute(
-        select(Member).where(Member.pass_serial == serial_uuid, Member.is_active == True)  # noqa: E712
+        select(Member).where(Member.pass_serial == serial_uuid, Member.is_active.is_(True))
+        .with_for_update(key_share=True).execution_options(populate_existing=True)
     )
     return result.scalar_one_or_none()
 
@@ -96,7 +107,8 @@ def _verify_apple_auth(request: Request, member: Member) -> None:
             detail="Pass has no auth token configured",
         )
 
-    if not bcrypt.checkpw(token.encode(), member.pass_auth_token_hashed.encode()):
+    token_bytes = token.encode()
+    if len(token_bytes) > 72 or not bcrypt.checkpw(token_bytes, member.pass_auth_token_hashed.encode()):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid pass auth token",
@@ -161,25 +173,30 @@ async def apple_register_device(
     db: AsyncSession = Depends(get_db),
 ):
     """Register a device to receive push updates for a pass."""
+    _require_apple_pass_type(pass_type_id)
     member = await _get_member_by_serial(db, serial_number)
     if member is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pass not found")
 
     _verify_apple_auth(request, member)
 
-    # Check for device binding conflict
+    device_hash = _apple_device_hash(device_id)
+    # An existing unscoped registration can be claimed only with its original
+    # push token. A scoped device may renew its push token without a transfer.
     if (
         member.device_push_token is not None
-        and member.device_push_token != body.pushToken
+        and (
+            member.device_platform != DevicePlatform.ios
+            or (member.apple_device_id_hash is not None and member.apple_device_id_hash != device_hash)
+            or (member.apple_device_id_hash is None and member.device_push_token != body.pushToken)
+        )
     ):
         await log_event(
             db,
             event_type="device_binding_conflict",
             target_id=member.id,
             detail={
-                "device_id": device_id,
-                "existing_token": member.device_push_token[:8] + "...",
-                "new_token": body.pushToken[:8] + "...",
+                "platform": "ios",
             },
             ip_address=request.client.host if request.client else None,
         )
@@ -189,7 +206,9 @@ async def apple_register_device(
         )
 
     # Bind the device
+    already_registered = member.apple_device_id_hash == device_hash and member.device_platform == DevicePlatform.ios
     member.device_push_token = body.pushToken
+    member.apple_device_id_hash = device_hash
     member.device_platform = DevicePlatform.ios
     await db.flush()
 
@@ -197,11 +216,12 @@ async def apple_register_device(
         db,
         event_type="apple_device_registered",
         target_id=member.id,
-        detail={"device_id": device_id, "pass_type_id": pass_type_id},
+        detail={"pass_type_id": pass_type_id},
         ip_address=request.client.host if request.client else None,
     )
 
-    return Response(status_code=status.HTTP_201_CREATED)
+    await db.commit()
+    return Response(status_code=status.HTTP_200_OK if already_registered else status.HTTP_201_CREATED)
 
 
 # ---------------------------------------------------------------------------
@@ -220,23 +240,29 @@ async def apple_unregister_device(
     db: AsyncSession = Depends(get_db),
 ):
     """Unregister a device from push updates for a pass."""
+    _require_apple_pass_type(pass_type_id)
     member = await _get_member_by_serial(db, serial_number)
     if member is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pass not found")
 
     _verify_apple_auth(request, member)
 
+    if member.device_platform != DevicePlatform.ios or member.apple_device_id_hash != _apple_device_hash(device_id):
+        raise HTTPException(status_code=404, detail="Registration not found")
     member.device_push_token = None
+    member.apple_device_id_hash = None
+    member.device_platform = DevicePlatform.none
     await db.flush()
 
     await log_event(
         db,
         event_type="apple_device_unregistered",
         target_id=member.id,
-        detail={"device_id": device_id, "pass_type_id": pass_type_id},
+        detail={"pass_type_id": pass_type_id},
         ip_address=request.client.host if request.client else None,
     )
 
+    await db.commit()
     return Response(status_code=status.HTTP_200_OK)
 
 
@@ -253,34 +279,39 @@ async def apple_get_latest_pass(
 ):
     """Return the latest .pkpass file for the given serial.
 
-    Supports If-Modified-Since header; returns 304 if unchanged.
+    Supports If-None-Match conditional requests. Date-only requests refresh
+    conservatively because database revisions can share or precede an HTTP date.
     """
+    _require_apple_pass_type(pass_type_id)
     member = await _get_member_by_serial(db, serial_number)
     if member is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pass not found")
 
     _verify_apple_auth(request, member)
 
-    # Check If-Modified-Since
-    if_modified_since = request.headers.get("If-Modified-Since")
-    if if_modified_since and member.updated_at:
-        try:
-            client_date = datetime.strptime(if_modified_since, "%a, %d %b %Y %H:%M:%S %Z").replace(
-                tzinfo=timezone.utc
-            )
-            if member.updated_at <= client_date:
-                return Response(status_code=status.HTTP_304_NOT_MODIFIED)
-        except ValueError:
-            pass  # Ignore malformed date headers
-
+    # A representation can change without a member timestamp change (for
+    # example after a signing certificate or pass configuration update).
+    # Validate the actual generated package, including its signature.
     pkpass_bytes = await _generate_pkpass_for_member(db, member)
+    await db.commit()
+    etag = f'"{hashlib.sha256(pkpass_bytes).hexdigest()}"'
+    headers = {
+        "Cache-Control": "no-store",
+        "Last-Modified": format_datetime(member.updated_at.astimezone(UTC), usegmt=True),
+        "ETag": etag,
+    }
+    if_none_match = request.headers.get("If-None-Match")
+    if if_none_match is not None:
+        if any(tag.strip().removeprefix("W/") in {"*", etag.removeprefix("W/")}
+               for tag in if_none_match.split(",")):
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
 
     return Response(
         content=pkpass_bytes,
         media_type="application/vnd.apple.pkpass",
         headers={
             "Content-Disposition": f'attachment; filename="{serial_number}.pkpass"',
-            "Last-Modified": datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT"),
+            **headers,
         },
     )
 
@@ -293,39 +324,37 @@ async def apple_get_latest_pass(
 async def apple_list_updated_passes(
     device_id: str,
     pass_type_id: str,
+    response: Response,
     passesUpdatedSince: str | None = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
-    """Return serial numbers of passes updated since the given tag.
+    """Return serial numbers registered to this device and pass type.
 
-    The ``passesUpdatedSince`` query param is an opaque tag (ISO timestamp).
+    Accept the opaque update tag for protocol compatibility. Transaction-start
+    timestamps can become visible out of order, so return all scoped serials.
     """
+    _require_apple_pass_type(pass_type_id)
+    response.headers["Cache-Control"] = "no-store"
     query = select(Member).where(
+        Member.apple_device_id_hash == _apple_device_hash(device_id),
         Member.device_push_token.is_not(None),
         Member.device_platform == DevicePlatform.ios,
         Member.is_active == True,  # noqa: E712
         Member.pass_serial.is_not(None),
     )
 
-    if passesUpdatedSince:
-        try:
-            since = datetime.fromisoformat(passesUpdatedSince)
-            query = query.where(Member.updated_at > since)
-        except ValueError:
-            pass  # Ignore malformed timestamps
-
     result = await db.execute(query)
     members = result.scalars().all()
 
     if not members:
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
+        return Response(status_code=status.HTTP_204_NO_CONTENT, headers={"Cache-Control": "no-store"})
 
     serials = [str(m.pass_serial) for m in members]
     last_updated = max(m.updated_at for m in members if m.updated_at)
 
     return SerialListResponse(
         serialNumbers=serials,
-        lastUpdated=last_updated.isoformat() if last_updated else datetime.now(timezone.utc).isoformat(),
+        lastUpdated=last_updated.isoformat() if last_updated else datetime.now(UTC).isoformat(),
     )
 
 
@@ -371,16 +400,20 @@ async def android_register_device(
             detail="Can only register your own device"
         )
     result = await db.execute(
-        select(Member).where(Member.id == body.member_id, Member.is_active == True)  # noqa: E712
+        select(Member).where(Member.id == body.member_id, Member.is_active.is_(True))
+        .with_for_update(key_share=True).execution_options(populate_existing=True)
     )
     member = result.scalar_one_or_none()
     if member is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Member not found")
 
+    # Reject sessions revoked while waiting for the member lock.
+    await get_current_member(request, db)
+
     # Check for device binding conflict
     if (
         member.device_push_token is not None
-        and member.device_push_token != body.push_token
+        and (member.device_platform != DevicePlatform.android or member.device_push_token != body.push_token)
     ):
         await log_event(
             db,
@@ -388,8 +421,6 @@ async def android_register_device(
             target_id=member.id,
             detail={
                 "platform": "android",
-                "existing_token": member.device_push_token[:8] + "...",
-                "new_token": body.push_token[:8] + "...",
             },
             ip_address=request.client.host if request.client else None,
         )
@@ -399,6 +430,7 @@ async def android_register_device(
         )
 
     member.device_push_token = body.push_token
+    member.apple_device_id_hash = None
     member.device_platform = DevicePlatform.android
     await db.flush()
 
@@ -410,6 +442,7 @@ async def android_register_device(
         ip_address=request.client.host if request.client else None,
     )
 
+    await db.commit()
     return Response(status_code=status.HTTP_201_CREATED)
 
 
@@ -421,6 +454,7 @@ async def android_register_device(
 async def download_pass(
     member_id: uuid.UUID,
     request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     current: Member = Depends(get_current_member),
 ):
@@ -435,13 +469,18 @@ async def download_pass(
         )
 
     result = await db.execute(
-        select(Member).where(Member.id == member_id, Member.is_active == True)  # noqa: E712
+        select(Member).where(Member.id == member_id, Member.is_active.is_(True))
+        .with_for_update(key_share=True).execution_options(populate_existing=True)
     )
     member = result.scalar_one_or_none()
     if member is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Member not found")
 
-    if not member.pass_serial:
+    current = await get_current_member(request, db)
+    if current.id != member_id and current.role.value != "admin":
+        raise HTTPException(status_code=403, detail="You can only download your own pass")
+
+    if not member.pass_serial or not member.totp_secret_encrypted:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Member does not have a pass provisioned",
@@ -455,12 +494,16 @@ async def download_pass(
         # Google Wallet flow
         serial_str = str(member.pass_serial)
         name = await pgp_decrypt(db, member.name_encrypted) if member.name_encrypted else ""
+        member_number = member.member_number
+        # Provider requests can be slow. Release the database lock and check
+        # that the credential is still current before returning a Wallet link.
+        await db.commit()
 
         # Ensure the pass object exists in Google Wallet
         await create_or_update_pass(
             issuer_id=settings.GOOGLE_WALLET_ISSUER_ID,  # issuer from settings
             member_name=name,
-            member_number=member.member_number,
+            member_number=member_number,
             pass_serial=serial_str,
             team_name=settings.TEAM_NAME,
             team_number=settings.TEAM_NUMBER,
@@ -470,15 +513,24 @@ async def download_pass(
             issuer_id=settings.GOOGLE_WALLET_ISSUER_ID,
             pass_serial=serial_str,
         )
+        member = await _get_member_by_serial(db, serial_str)
+        current = await get_current_member(request, db)
+        if current.id != member_id and current.role.value != "admin":
+            raise HTTPException(status_code=403, detail="You can only download your own pass")
+        if member is None or member.id != member_id:
+            raise HTTPException(status_code=409, detail="Pass changed while preparing download. Please retry.")
+        response.headers["Cache-Control"] = "no-store"
         return {"platform": "android", "add_to_wallet_url": wallet_url}
     else:
         # Apple Wallet flow
         pkpass_bytes = await _generate_pkpass_for_member(db, member)
+        await db.commit()
 
         return Response(
             content=pkpass_bytes,
             media_type="application/vnd.apple.pkpass",
             headers={
                 "Content-Disposition": f'attachment; filename="{member.pass_serial}.pkpass"',
+                "Cache-Control": "no-store",
             },
         )

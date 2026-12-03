@@ -20,6 +20,13 @@ logger = logging.getLogger(__name__)
 MAX_QUEUE_SIZE = 10_000
 
 
+def canonical_serial(serial: str | None) -> str:
+    try:
+        return str(uuid.UUID(serial))
+    except (ValueError, TypeError, AttributeError):
+        return serial or ""
+
+
 class OfflineManager:
     """Manages encrypted member cache and an offline event queue."""
 
@@ -107,8 +114,85 @@ class OfflineManager:
             self._conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS ix_offline_queue_event_id ON offline_queue(event_id)"
             )
+            # A live request may commit before its response reaches the kiosk.
+            # Keep these attempts separate from the automatically replayed queue.
+            self._conn.execute("""CREATE TABLE IF NOT EXISTS live_scan_attempts (
+                serial TEXT PRIMARY KEY, member_id TEXT, timestamp TEXT NOT NULL,
+                method TEXT NOT NULL
+            )""")
+            self._conn.execute("""CREATE TABLE IF NOT EXISTS live_scan_reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, serial TEXT NOT NULL,
+                member_id TEXT, timestamp TEXT NOT NULL, method TEXT NOT NULL,
+                reviewed_at TEXT NOT NULL, reviewed_by TEXT NOT NULL
+            )""")
 
-    def queue_event(self, payload: dict) -> None:
+    def record_live_attempt(self, serial: str, member_id: str | None, timestamp: str, method: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO live_scan_attempts (serial, member_id, timestamp, method) VALUES (?, ?, ?, ?)",
+                (serial, member_id, timestamp, method),
+            )
+
+    def clear_live_attempt(self, serial: str) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM live_scan_attempts WHERE serial=?", (serial,))
+
+    def has_live_attempt(self, serial: str, member_id: str | None) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM live_scan_attempts WHERE serial=? OR member_id=? "
+            "OR member_id IS NULL OR ? IS NULL LIMIT 1", (serial, member_id, member_id),
+        ).fetchone() is not None
+
+    def get_live_attempts(self) -> list[tuple]:
+        return self._conn.execute(
+            "SELECT serial, member_id, timestamp, method FROM live_scan_attempts ORDER BY timestamp",
+        ).fetchall()
+
+    def resolve_live_attempt(self, serial: str, admin_id: str) -> None:
+        """Keep a local record of the administrator's manual reconciliation."""
+        with self._conn:
+            cursor = self._conn.execute(
+                "INSERT INTO live_scan_reviews (serial, member_id, timestamp, method, reviewed_at, reviewed_by) "
+                "SELECT serial, member_id, timestamp, method, ?, ? FROM live_scan_attempts WHERE serial=?",
+                (datetime.now(timezone.utc).isoformat(), admin_id, serial),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Scan attempt no longer exists")
+            self._conn.execute("DELETE FROM live_scan_attempts WHERE serial=?", (serial,))
+
+    def pending_scan_identities(self) -> list[tuple[str, str | None]]:
+        rows = self._conn.execute(
+            "SELECT json_extract(payload, '$.serial'), json_extract(payload, '$.local_member_id') "
+            "FROM offline_queue WHERE synced=0 ORDER BY id",
+        ).fetchall()
+        return [(canonical_serial(serial), member_id) for serial, member_id in rows]
+
+    def bind_cached_members(self, member_ids: dict[str, str]) -> None:
+        """Retain legacy queue identity before a cache refresh replaces a serial."""
+        with self._conn:
+            rows = self._conn.execute(
+                "SELECT id, json_extract(payload, '$.serial') FROM offline_queue "
+                "WHERE synced=0 AND json_extract(payload, '$.local_member_id') IS NULL",
+            ).fetchall()
+            for row_id, serial in rows:
+                member_id = member_ids.get(canonical_serial(serial))
+                if member_id:
+                    self._conn.execute(
+                        "UPDATE offline_queue SET payload=json_set(payload, '$.local_member_id', ?) WHERE id=?",
+                        (member_id, row_id),
+                    )
+            for serial, member_id, _, _ in self.get_live_attempts():
+                if member_id is None and serial in member_ids:
+                    self._conn.execute(
+                        "UPDATE live_scan_attempts SET member_id=? WHERE serial=?",
+                        (member_ids[serial], serial),
+                    )
+
+    @property
+    def review_count(self) -> int:
+        return self._conn.execute("SELECT COUNT(*) FROM live_scan_attempts").fetchone()[0]
+
+    def queue_event(self, payload: dict, *, clear_attempt: str | None = None) -> None:
         # Count and insert in a single SQLite write statement so concurrent
         # connections cannot each consume the final available slot.
         with self._conn:
@@ -121,6 +205,8 @@ class OfflineManager:
             )
             if cursor.rowcount == 0:
                 raise OfflineQueueFullError("Offline queue is full")
+            if clear_attempt is not None:
+                self._conn.execute("DELETE FROM live_scan_attempts WHERE serial=?", (clear_attempt,))
 
     def get_pending_events(self) -> list[dict]:
         rows = self._conn.execute(

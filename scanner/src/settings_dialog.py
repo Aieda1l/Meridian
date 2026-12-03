@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from PyQt6.QtCore import QRectF, Qt, QPropertyAnimation, QEasingCurve
 from PyQt6.QtGui import QColor, QFont, QPainter, QPaintEvent
 from PyQt6.QtWidgets import (
@@ -15,6 +17,7 @@ from PyQt6.QtWidgets import (
 )
 
 from . import styles
+from .api_client import ApiClient
 from .config import ScannerConfig, save_config
 from .shadows import paint_neo_raised, NEO_RADIUS, NEO_RADIUS_XL
 from .neo_alert import NeoAlertPopup
@@ -28,6 +31,7 @@ class AdminLoginDialog(QDialog):
         super().__init__(parent)
         self.api_client = api_client
         self._authenticated = False
+        self.identity = None
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setFixedSize(400, 340)
         self.setStyleSheet(styles.GLOBAL_STYLE)
@@ -125,6 +129,7 @@ class AdminLoginDialog(QDialog):
                 self._error_label.setText("Access denied. Admin or mentor role required.")
                 return
             self._authenticated = True
+            self.identity = result
             self.accept()
         except Exception as exc:
             err = str(exc)
@@ -143,10 +148,12 @@ class AdminLoginDialog(QDialog):
 class SettingsDialog(QDialog):
     """Configuration dialog with neumorphic card background."""
 
-    def __init__(self, config: ScannerConfig, api_client, parent=None) -> None:
+    def __init__(self, config: ScannerConfig, api_client, parent=None, *, review_callback=None, pending=False) -> None:
         super().__init__(parent)
         self.config = config
         self.api_client = api_client
+        self.review_callback = review_callback
+        self.pending = pending
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setFixedSize(500, 580)
         self.setStyleSheet(styles.GLOBAL_STYLE)
@@ -216,6 +223,11 @@ class SettingsDialog(QDialog):
         form.addRow(_label(""), self.selfie_check)
 
         root.addLayout(form)
+        if self.review_callback:
+            review_btn = NeoButton(text="Review unresolved scans")
+            review_btn.setFixedHeight(44)
+            review_btn.clicked.connect(self.review_callback)
+            root.addWidget(review_btn)
         root.addStretch()
 
         # Action buttons
@@ -242,15 +254,24 @@ class SettingsDialog(QDialog):
         root.addLayout(btn_row)
 
     def _test_connection(self) -> None:
-        self.api_client.base_url = self.api_url_input.text().rstrip("/")
-        self.api_client.headers["X-Scanner-Key"] = self.api_key_input.text()
-        ok = self.api_client.test_connection()
+        config = replace(self.config, api_base_url=self.api_url_input.text(),
+                         api_key=self.api_key_input.text(), scanner_id=self.scanner_id_input.text())
+        client = ApiClient(config)
+        try:
+            ok = client.test_connection()
+        finally:
+            client.close()
         if ok:
             NeoAlertPopup.success(self, "Connected successfully!")
         else:
             NeoAlertPopup.error(self, "Connection failed. Check URL and API key.")
 
     def _save(self) -> None:
+        if self.pending and (self.api_url_input.text().rstrip("/") != self.config.api_base_url.rstrip("/")
+                             or self.scanner_id_input.text() != self.config.scanner_id
+                             or self.api_key_input.text() != self.config.api_key):
+            NeoAlertPopup.error(self, "Reconcile pending scans before changing the scanner credentials or API URL.")
+            return
         self.config.api_base_url = self.api_url_input.text()
         self.config.api_key = self.api_key_input.text()
         self.config.scanner_id = self.scanner_id_input.text()

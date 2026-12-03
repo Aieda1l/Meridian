@@ -11,7 +11,7 @@ import hmac
 import json
 import logging
 import uuid
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
@@ -46,7 +46,7 @@ from app.services.audit import log_event
 from app.services.checkout import close_session
 from app.services.hour_caps import evaluate_hour_caps
 from app.services.hours import compute_member_hours
-from app.services.scan_validation import validate_nfc_payload, validate_totp_code
+from app.services.scan_validation import validate_durable_totp, validate_nfc_payload
 from app.services.season import get_active_season
 
 logger = logging.getLogger("meridian.scanner")
@@ -62,11 +62,15 @@ async def _get_member_by_serial(db: AsyncSession, serial: str) -> Member:
     """Lock an active member for a scanner attendance transition."""
     # PostgreSQL FOR NO KEY UPDATE serializes scanner transitions without
     # blocking foreign-key checks from session timeout notifications.
+    try:
+        serial_uuid = uuid.UUID(serial)
+    except ValueError:
+        raise HTTPException(404, "Member not found for the given pass serial") from None
     result = await db.execute(
         select(Member).where(
-            Member.pass_serial == serial,
+            Member.pass_serial == serial_uuid,
             Member.is_active == True,  # noqa: E712
-        ).with_for_update(key_share=True)
+        ).with_for_update(key_share=True).execution_options(populate_existing=True)
     )
     member = result.scalar_one_or_none()
     if member is None:
@@ -109,7 +113,7 @@ async def _validate_scan(
                 detail="nfc_payload is required for NFC method",
             )
         valid = await validate_nfc_payload(
-            pass_serial=body.serial,
+            pass_serial=str(member.pass_serial),
             nfc_payload=body.nfc_payload,
             member_totp_secret_encrypted=member.totp_secret_encrypted,
             db=db,
@@ -120,13 +124,10 @@ async def _validate_scan(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="totp_code is required for QR method",
             )
-        valid = await validate_totp_code(
-            code=body.totp_code,
-            member_totp_secret_encrypted=member.totp_secret_encrypted,
-            db=db,
-            redis_client=redis_client,
-            pass_serial=str(member.pass_serial),
-            consume=consume,
+        at = datetime.now(UTC)
+        valid = await validate_durable_totp(
+            body.totp_code, member.totp_secret_encrypted, db, member.id, member.pass_serial, at,
+            historical=False, consume=consume, redis_client=redis_client,
         )
     else:
         valid = False
@@ -174,7 +175,7 @@ async def scanner_checkin(
         )
 
     season = await get_active_season(db)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     new_session = Session(
         member_id=member.id,
@@ -215,6 +216,7 @@ async def scanner_checkin(
         ip_address=request.client.host if request.client else None,
     )
 
+    await db.commit()
     return CheckInResponse(
         success=True,
         member_name=member_name,
@@ -256,7 +258,7 @@ async def scanner_checkout(
             detail="No open session found for this member",
         )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     close_session(open_session, CheckOutMethod(body.method), now)
 
@@ -299,6 +301,7 @@ async def scanner_checkout(
         ip_address=request.client.host if request.client else None,
     )
 
+    await db.commit()
     return CheckOutResponse(
         success=True,
         member_name=member_name,
@@ -368,7 +371,7 @@ async def scanner_heartbeat(
     scanner: Scanner = Depends(get_current_scanner),
 ):
     """Accept a scanner heartbeat and report whether the cache is stale."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     scanner.last_seen_at = now
     await db.flush()
 
@@ -405,6 +408,28 @@ async def scanner_flush_queue(
     if len(set(event_ids)) != len(event_ids):
         raise HTTPException(422, "Offline event IDs must be unique within a batch")
 
+    # Serialize batches for this scanner without taking a scanner row write
+    # lock. Cache invalidation must be able to update that row while a batch
+    # waits for an attendance session held by another transaction.
+    await db.execute(select(func.pg_advisory_xact_lock(
+        func.hashtextextended(f"meridian:offline-receipts:{scanner_id}", 0),
+    )))
+
+    # Acquire member locks in the same order as administrative mutations,
+    # independent of the chronological order in which events must be applied.
+    serials = set()
+    for event in body.events:
+        try:
+            serials.add(uuid.UUID(event.serial))
+        except ValueError:
+            continue
+    locked_serials = {
+        str(serial) for serial in (await db.execute(
+            select(Member.pass_serial).where(
+                Member.pass_serial.in_(serials), Member.is_active.is_(True),
+            ).order_by(Member.id).with_for_update(key_share=True)
+        )).scalars()
+    }
     for idx, event in enumerate(body.events):
         serial = event.serial
         try:
@@ -427,6 +452,8 @@ async def scanner_flush_queue(
                 if not already_applied:
                     if serial in blocked_serials:
                         raise HTTPException(409, "Earlier event for member remains pending")
+                    if serial not in locked_serials:
+                        raise HTTPException(404, "Member not found for the given pass serial")
                     await _apply_offline_event(db, scanner_id, serial, event)
                     await db.flush()
             if already_applied:
@@ -478,6 +505,21 @@ async def _apply_offline_event(
         raise HTTPException(409, "Invalid offline event time")
 
     member = await _get_member_by_serial(db, serial)
+    if not settings.DEBUG_SKIP_SCAN_VALIDATION:
+        secret = member.totp_secret_encrypted
+        if secret is None:
+            raise HTTPException(401, "Offline scan validation failed")
+        if event.method == "nfc":
+            valid = event.nfc_payload is not None and await validate_nfc_payload(
+                serial, event.nfc_payload, secret, db,
+            )
+        else:
+            valid = event.totp_code is not None and await validate_durable_totp(
+                event.totp_code, secret, db, member.id, member.pass_serial, event.timestamp,
+                historical=True, consume=True,
+            )
+        if not valid:
+            raise HTTPException(401, "Offline scan validation failed")
     if event.action == "checkin":
         # An offline open session cannot overlap any later or still-open
         # session. Historical conflicts require reconciliation by an admin.
@@ -491,9 +533,14 @@ async def _apply_offline_event(
         )
         if conflict.scalar_one_or_none() is not None:
             raise HTTPException(409, "Conflicting attendance session")
-        season = await get_active_season(db)
+        scan_date = event.timestamp.astimezone(UTC).date()
+        seasons = (await db.execute(select(Season.id).where(
+            Season.start_date <= scan_date, Season.end_date >= scan_date,
+        ).limit(2))).scalars().all()
+        if len(seasons) != 1:
+            raise HTTPException(409, "Offline event requires season reconciliation")
         session = Session(
-            member_id=member.id, season_id=season.id, scanner_id=scanner_id,
+            member_id=member.id, season_id=seasons[0], scanner_id=scanner_id,
             check_in_at=event.timestamp, check_in_method=CheckInMethod(event.method),
             status=SessionStatus.open,
         )

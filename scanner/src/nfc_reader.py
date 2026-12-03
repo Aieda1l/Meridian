@@ -16,11 +16,25 @@ class NfcReaderThread(QThread):
     def __init__(self) -> None:
         super().__init__()
         self._running = True
+        self._last_uri: str | None = None
+        self._absent_polls = 0
+
+    def _reset_card_presence(self) -> None:
+        self._absent_polls += 1
+        if self._absent_polls >= 2:
+            self._last_uri = None
+
+    def _should_emit_uri(self, uri: str) -> bool:
+        self._absent_polls = 0
+        if uri == self._last_uri:
+            return False
+        self._last_uri = uri
+        return True
 
     def run(self) -> None:  # noqa: C901
         try:
+            from smartcard.Exceptions import CardConnectionException, NoCardException  # type: ignore[import-untyped]
             from smartcard.System import readers  # type: ignore[import-untyped]
-            from smartcard.Exceptions import NoCardException, CardConnectionException  # type: ignore[import-untyped]
         except ImportError:
             self.reader_status.emit(False)
             return
@@ -29,6 +43,7 @@ class NfcReaderThread(QThread):
             try:
                 reader_list = readers()
                 if not reader_list:
+                    self._absent_polls = 0
                     self.reader_status.emit(False)
                     time.sleep(2)
                     continue
@@ -36,9 +51,13 @@ class NfcReaderThread(QThread):
                 reader = reader_list[0]
                 self.reader_status.emit(True)
 
+                connection = None
+                connected = False
                 try:
                     connection = reader.createConnection()
                     connection.connect()
+                    connected = True
+                    self._absent_polls = 0
 
                     # Select NDEF application
                     SELECT_NDEF = [0x00, 0xA4, 0x04, 0x00, 0x07, 0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01]
@@ -59,14 +78,25 @@ class NfcReaderThread(QThread):
                                 start = payload.index("frcattend://")
                                 end = payload.find("\x00", start)
                                 uri = payload[start:end] if end > 0 else payload[start:]
-                                self.card_detected.emit(uri.strip())
-
-                    connection.disconnect()
-                except (NoCardException, CardConnectionException):
-                    pass
+                                uri = uri.strip()
+                                if uri.startswith("frcattend://"):
+                                    if self._should_emit_uri(uri):
+                                        self.card_detected.emit(uri)
+                except NoCardException:
+                    if not connected:
+                        self._reset_card_presence()
+                except CardConnectionException:
+                    self._absent_polls = 0
+                finally:
+                    if connected and connection is not None:
+                        try:
+                            connection.disconnect()
+                        except (NoCardException, CardConnectionException):
+                            self._absent_polls = 0
 
                 time.sleep(0.5)
             except Exception:
+                self._absent_polls = 0
                 self.reader_status.emit(False)
                 time.sleep(2)
 

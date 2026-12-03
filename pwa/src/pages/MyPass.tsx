@@ -67,6 +67,9 @@ export default function MyPass() {
   const [totpCode, setTotpCode] = useState('------');
   const [secondsLeft, setSecondsLeft] = useState(30);
   const [error, setError] = useState('');
+  const [walletUrl, setWalletUrl] = useState<string | null>(null);
+  const [walletError, setWalletError] = useState('');
+  const [walletLoading, setWalletLoading] = useState(false);
 
   // Fetch pass data once
   useEffect(() => {
@@ -177,18 +180,33 @@ export default function MyPass() {
       <div className="neo-card space-y-3">
         <h3 className="font-semibold text-neo-dark">Install Wallet Pass</h3>
         <p className="text-sm text-neo-muted">
-          Add your pass to Apple Wallet or Google Wallet for NFC tap check-in and a rotating QR code on your lock screen.
+          Add your pass to Apple Wallet or Google Wallet. For rotating QR check-in, use the code above.
         </p>
+        {walletUrl && (
+          <a href={walletUrl} target="_blank" rel="noopener noreferrer" className="neo-btn neo-btn-fill-secondary block w-full py-3 text-center font-medium">
+            Continue to Google Wallet
+          </a>
+        )}
         <button
           onClick={async () => {
+            setWalletUrl(null);
+            setWalletError('');
+            setWalletLoading(true);
             try {
               const res = await apiRequest(`/passes/download/${user!.id}`);
 
               const ct = res.headers.get('content-type') || '';
               if (ct.includes('json')) {
                 // Google Wallet — returns a save link
-                const { save_url } = await res.json();
-                window.open(save_url, '_blank');
+                const { add_to_wallet_url } = await res.json();
+                if (typeof add_to_wallet_url !== 'string' || !add_to_wallet_url) {
+                  throw new Error('Wallet download did not return a save link');
+                }
+                const url = new URL(add_to_wallet_url);
+                if (url.origin !== 'https://pay.google.com' || !url.pathname.startsWith('/gp/v/save/')) {
+                  throw new Error('Invalid Google Wallet save link');
+                }
+                setWalletUrl(url.href);
               } else {
                 // Apple Wallet — returns .pkpass blob
                 const blob = await res.blob();
@@ -200,14 +218,17 @@ export default function MyPass() {
                 URL.revokeObjectURL(url);
               }
             } catch {
-              // toast would be nice but we don't import it here to keep it simple
-              alert('Failed to download pass. Try again later.');
+              setWalletError('Failed to download pass. Try again later.');
+            } finally {
+              setWalletLoading(false);
             }
           }}
-          className="neo-btn neo-btn-fill-secondary w-full py-3 font-medium"
+          disabled={walletLoading}
+          className={`neo-btn ${walletUrl ? '' : 'neo-btn-fill-secondary'} w-full py-3 font-medium`}
         >
-          Add to Wallet
+          {walletLoading ? 'Preparing pass…' : walletUrl ? 'Prepare another pass' : 'Add to Wallet'}
         </button>
+        {walletError && <p role="alert" className="text-sm text-neo-dark">{walletError}</p>}
       </div>
     </div>
   );

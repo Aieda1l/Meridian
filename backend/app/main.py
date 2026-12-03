@@ -28,6 +28,8 @@ from app.core.database import async_session_factory
 from app.core.rate_limit import limiter
 from app.core.redis import redis as redis_client
 from app.models.auth_session import AuthSession
+from app.models.member import Member
+from app.models.qr_replay import QRReplay, QRReplayEpoch
 from app.services.audit import log_event
 
 logger = logging.getLogger("meridian.autotimeout")
@@ -66,12 +68,25 @@ async def _verify_auth_session_schema(db: AsyncSession) -> None:
         ) from exc
 
 
+async def _verify_pass_replay_schema(db: AsyncSession) -> None:
+    """Require the Wallet scope and durable QR replay migrations."""
+    try:
+        await db.execute(select(Member.apple_device_id_hash).limit(0))
+        await db.execute(select(QRReplay).limit(0))
+        epoch = await db.get(QRReplayEpoch, True)
+        if epoch is None:
+            raise RuntimeError("QR replay epoch missing; apply Alembic migrations before starting the backend.")
+    except SQLAlchemyError as exc:
+        raise RuntimeError("Pass/replay schema unavailable; apply Alembic migrations before starting the backend.") from exc
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application startup/shutdown lifecycle."""
     # Startup: verify the required database schema and Redis connectivity.
     async with async_session_factory() as db:
         await _verify_auth_session_schema(db)
+        await _verify_pass_replay_schema(db)
     await redis_client.ping()
     task = asyncio.create_task(_auto_timeout_loop())
     yield

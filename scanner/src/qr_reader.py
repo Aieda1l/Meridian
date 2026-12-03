@@ -8,9 +8,9 @@ import time
 
 import cv2
 import numpy as np
-from pyzbar import pyzbar
 from PyQt6.QtCore import QThread, pyqtSignal
 from PyQt6.QtGui import QImage
+from pyzbar import pyzbar
 
 
 class QrReaderThread(QThread):
@@ -30,6 +30,7 @@ class QrReaderThread(QThread):
     _DECODE_WIDTH = 640          # px — scale down before pyzbar
     _PREVIEW_EVERY = 3           # emit 1 preview frame every N captures
     _SELFIE_QUALITY = 60         # JPEG quality for selfie snapshots
+    _ABSENCE_SECONDS = 0.5
 
     def __init__(self, webcam_index: int = 0, selfie_enabled: bool = True) -> None:
         super().__init__()
@@ -38,6 +39,22 @@ class QrReaderThread(QThread):
         self._lock = threading.Lock()
         self._webcam_index = webcam_index
         self._selfie_enabled = selfie_enabled
+        self._attendance_qr_present = False
+        self._absent_since: float | None = None
+
+    def _should_emit_qr(self, _uri: str) -> bool:
+        self._absent_since = None
+        if self._attendance_qr_present:
+            return False
+        self._attendance_qr_present = True
+        return True
+
+    def _reset_qr_presence(self) -> None:
+        now = time.monotonic()
+        if self._absent_since is None:
+            self._absent_since = now
+        elif now - self._absent_since >= self._ABSENCE_SECONDS:
+            self._attendance_qr_present = False
 
     def run(self) -> None:
         cap = cv2.VideoCapture(self._webcam_index)
@@ -55,11 +72,13 @@ class QrReaderThread(QThread):
                 paused = self._paused
 
             if paused:
+                self._absent_since = None
                 time.sleep(0.05)
                 continue
 
             ret, frame = cap.read()
             if not ret:
+                self._absent_since = None
                 time.sleep(0.05)
                 continue
 
@@ -75,9 +94,13 @@ class QrReaderThread(QThread):
                 small = frame
 
             decoded = pyzbar.decode(small)
+            attendance_qr_seen = False
             for obj in decoded:
                 qr_data = obj.data.decode("utf-8", errors="ignore")
                 if not qr_data.startswith("frcattend://"):
+                    continue
+                attendance_qr_seen = True
+                if not self._should_emit_qr(qr_data):
                     continue
 
                 # Highlight QR on the full-res frame (scale points back up)
@@ -100,6 +123,9 @@ class QrReaderThread(QThread):
                 with self._lock:
                     self._paused = True
                 break
+
+            if not attendance_qr_seen:
+                self._reset_qr_presence()
 
             # Emit preview at reduced rate to avoid saturating the GUI thread
             if frame_counter % self._PREVIEW_EVERY == 0:
