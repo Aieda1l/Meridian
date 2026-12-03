@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createGeofenceReporter } from './geofenceReporter.ts';
+import { createGeofenceReporter, createObservationClock } from './geofenceReporter.ts';
 
 const sessionId = 'synthetic-session';
 const inside = { latitude: 1, longitude: 2, accuracy_meters: 0, outside: false };
@@ -164,25 +164,74 @@ test('a failed return is retried before a queued exit', async (t) => {
   assert.equal(calls[2].action, 'exit');
 });
 
-test('future fixes are rejected and backward clock corrections reset the local watermark', async (t) => {
+test('server-anchored observation time survives a backward device clock correction', async (t) => {
   const originalNow = Date.now;
-  let now = originalNow();
-  Date.now = () => now;
+  let offset = 4000;
+  Date.now = () => originalNow() + offset;
   t.after(() => { Date.now = originalNow; });
-  const { reporter, calls, states } = harness();
+  const clock = createObservationClock(new Date(originalNow()).toISOString());
+  let watermark = -Infinity;
+  let activeGrace = false;
+  const states = [];
+  const calls = [];
+  const reporter = createGeofenceReporter({
+    memberId: 'synthetic-member', sessionId, now: clock.now,
+    async report(action, body) {
+      calls.push(body);
+      const observed = Date.parse(body.observed_at);
+      assert.ok(observed <= originalNow() + 5000);
+      if (observed <= watermark) return { ...state(activeGrace), status: 'stale_observation' };
+      watermark = observed;
+      activeGrace = action === 'exit';
+      return state(activeGrace);
+    },
+    onState: (value) => states.push(value),
+    onFailure: () => assert.fail('unexpected failure'),
+  });
   t.after(() => reporter.stop());
-  reporter.observe(outside, now + 60_000);
-  assert.equal(calls.length, 0);
-  reporter.observe(outside, now);
-  now -= 10_000;
-  reporter.observe(inside, now);
-  assert.equal(calls[0].signal.aborted, true);
+  assert.equal(clock.fromDeviceTime(Date.now() + 60_000), undefined);
+  assert.equal(clock.fromDeviceTime(Date.now() - 60_000), undefined);
+  const exitDeviceTime = Date.now();
+  reporter.observe(outside, clock.fromDeviceTime(exitDeviceTime));
   await tick();
-  assert.equal(calls[1].action, 'return');
-  calls[0].resolve(state(true));
-  calls[1].resolve(state(false));
+  assert.equal(activeGrace, true);
+  offset = 0;
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(Date.now() < exitDeviceTime);
+  reporter.observe(inside, clock.fromDeviceTime(Date.now()));
   await tick();
-  assert.deepEqual(states, [state(false)]);
-  reporter.observe(outside, now - 1);
   assert.equal(calls.length, 2);
+  assert.ok(Date.parse(calls[1].observed_at) > Date.parse(calls[0].observed_at));
+  assert.equal(activeGrace, false);
+  assert.deepEqual(states, [state(true), state(false)]);
+});
+
+test('a conflicting stale response requests a fresh fix without re-dating the rejected observation', async (t) => {
+  const reconciliations = [];
+  const { reporter, calls } = harness({ onReconcile: (value) => reconciliations.push(value) });
+  t.after(() => reporter.stop());
+  const now = Date.now();
+  const conflict = { ...state(true), status: 'stale_observation' };
+  reporter.observe(inside, now);
+  calls[0].resolve(conflict);
+  await tick();
+  assert.deepEqual(reconciliations, [conflict]);
+  assert.equal(calls.length, 1);
+  reporter.observe(inside, now + 1);
+  reporter.observe(outside, now + 2);
+  calls[1].resolve(conflict);
+  await tick();
+  assert.equal(reconciliations.length, 1);
+  assert.equal(calls[2].action, 'exit');
+  calls[2].resolve(conflict);
+  await tick();
+  assert.equal(reconciliations.length, 1);
+});
+
+test('documents with a plausible common clock do not rebase observations on unequal configuration latency', () => {
+  const fast = createObservationClock(new Date().toISOString());
+  const slow = createObservationClock(new Date(Date.now() - 4000).toISOString(), performance.now() - 4000);
+  assert.ok(Math.abs(fast.now() - slow.now()) < 100);
+  const skewed = createObservationClock(new Date(Date.now() + 60_000).toISOString());
+  assert.ok(skewed.now() - fast.now() > 59_000);
 });

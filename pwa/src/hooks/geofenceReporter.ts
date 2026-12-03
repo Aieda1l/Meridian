@@ -2,6 +2,9 @@ export interface GraceState {
   session_id: string;
   grace_deadline_at: string | null;
   grace_period_remaining_seconds: number;
+  server_time?: string;
+  last_observed_at?: string | null;
+  status?: string;
 }
 
 export interface GeofenceReading {
@@ -21,29 +24,52 @@ interface ReporterOptions {
   }, signal: AbortSignal) => Promise<GraceState>;
   onState: (state: GraceState) => void;
   onFailure: () => void;
+  onReconcile?: (state: GraceState) => void;
+  now?: () => number;
   retryMs?: number;
   requestTimeoutMs?: number;
 }
 
-export function createGeofenceReporter({ memberId, sessionId, report, onState, onFailure, retryMs = 2000, requestTimeoutMs = 10_000 }: ReporterOptions) {
+// Use the browser's shared monotonic time scale across documents. Calibrate
+// against the server when it is implausibly far from server time, allowing for
+// the configuration request's round-trip latency.
+export function createObservationClock(serverTime: string, requestStartedAt = performance.now()) {
+  const serverAtStart = Date.parse(serverTime);
+  if (!Number.isFinite(serverAtStart)) throw new Error('Invalid geofence server time');
+  const receivedAt = performance.now();
+  const localAtStart = performance.timeOrigin + receivedAt;
+  const roundTrip = Math.max(0, receivedAt - requestStartedAt);
+  let offset = localAtStart < serverAtStart - 1000 || localAtStart > serverAtStart + roundTrip + 1000
+    ? serverAtStart - localAtStart : 0;
+  const now = () => Math.floor(performance.timeOrigin + performance.now() + offset);
+  return {
+    now,
+    synchronize(serverTime: string) {
+      const serverNow = Date.parse(serverTime);
+      if (serverNow > now() + 1000) offset = serverNow - performance.timeOrigin - performance.now();
+    },
+    fromDeviceTime(deviceTime: number) {
+      const age = Date.now() - deviceTime;
+      if (!Number.isFinite(age) || age < -5000 || age > 30_000) return undefined;
+      return now() - Math.max(0, age);
+    },
+  };
+}
+
+export function createGeofenceReporter({ memberId, sessionId, report, onState, onFailure, onReconcile, now = Date.now, retryMs = 2000, requestTimeoutMs = 10_000 }: ReporterOptions) {
   const pending: { reading: GeofenceReading; observedAt: number }[] = [];
   let stopped = false;
   let inFlight = false;
   let latestObservedAt = -Infinity;
-  let lastWallTime = Date.now();
-  let lastMonotonicTime = performance.now();
-  let clockGeneration = 0;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let controller: AbortController | undefined;
 
   async function drain() {
     if (stopped || inFlight || retryTimer !== undefined) return;
-    const now = Date.now();
-    while (pending.length && now - pending[0].observedAt > 30_000) pending.shift();
+    while (pending.length && now() - pending[0].observedAt > 30_000) pending.shift();
     const observation = pending.shift();
     if (!observation) return;
     const { outside, ...location } = observation.reading;
-    const generation = clockGeneration;
     inFlight = true;
     controller = new AbortController();
     const requestController = controller;
@@ -59,11 +85,16 @@ export function createGeofenceReporter({ memberId, sessionId, report, onState, o
         }, requestController.signal),
         aborted,
       ]);
-      if (stopped || generation !== clockGeneration) return;
+      if (stopped) return;
       if (state.session_id !== sessionId) throw new Error('Geofence session changed');
       onState(state);
+      if (state.status === 'stale_observation' && !pending.length && outside !== (state.grace_deadline_at !== null)) {
+        // Do not re-date the rejected fix. Obtain a fresh position if the
+        // latest local reading disagrees with the authoritative state.
+        onReconcile?.(state);
+      }
     } catch {
-      if (stopped || generation !== clockGeneration) return;
+      if (stopped) return;
       // A later return can reconcile an uncertain exit. An uncertain return
       // must precede a subsequent exit so it can cancel the original deadline.
       if (!pending.length || (!outside && pending[0].reading.outside)) {
@@ -83,30 +114,18 @@ export function createGeofenceReporter({ memberId, sessionId, report, onState, o
   }
 
   return {
-    observe(reading: GeofenceReading, observedAt = Date.now()) {
-      if (stopped) return;
-      const now = Date.now();
-      const monotonic = performance.now();
-      if (now < lastWallTime || now - lastWallTime < monotonic - lastMonotonicTime - 1000) {
-        // Discard observations from the old clock epoch, including a failed
-        // in-flight request, rather than suppressing newly acquired fixes.
-        clockGeneration++;
-        latestObservedAt = -Infinity;
-        pending.length = 0;
-        if (retryTimer !== undefined) clearTimeout(retryTimer);
-        retryTimer = undefined;
-        controller?.abort();
-      }
-      lastWallTime = now;
-      lastMonotonicTime = monotonic;
-      if (observedAt < now - 30_000 || observedAt > now + 5_000) return;
-      if (!Number.isFinite(observedAt) || observedAt < latestObservedAt) return;
+    observe(reading: GeofenceReading, observedAt = now()) {
+      if (stopped) return false;
+      const currentTime = now();
+      if (observedAt < currentTime - 30_000 || observedAt > currentTime + 5_000) return false;
+      if (!Number.isFinite(observedAt) || observedAt < latestObservedAt) return false;
       latestObservedAt = observedAt;
       // Coalesce repeated readings on one side, retaining each transition.
-      while (pending.length && now - pending[0].observedAt > 30_000) pending.shift();
+      while (pending.length && currentTime - pending[0].observedAt > 30_000) pending.shift();
       if (pending[pending.length - 1]?.reading.outside === reading.outside) pending.pop();
       pending.push({ reading, observedAt });
       void drain();
+      return true;
     },
     stop() {
       stopped = true;

@@ -195,7 +195,11 @@ async def test_geofence_deadline_lifecycle(monkeypatch):
             assert delayed.json()["grace_deadline_at"] is None
             new_exit = await post("exit", at(outside, 300))
             assert new_exit.json()["status"] == "grace_period_started"
-            assert (await post("return", at(inside, 200))).json()["grace_deadline_at"] == new_exit.json()["grace_deadline_at"]
+            stale_return = (await post("return", at(inside, 200))).json()
+            assert stale_return["status"] == "stale_observation"
+            assert stale_return["grace_deadline_at"] == new_exit.json()["grace_deadline_at"]
+            assert datetime.fromisoformat(stale_return["last_observed_at"]) == observed + timedelta(milliseconds=300)
+            assert datetime.fromisoformat(stale_return["server_time"]).utcoffset() == timedelta(0)
             assert (await post("return", at(inside, 400))).json()["grace_deadline_at"] is None
             assert (await post("exit", at(outside, -60_000))).status_code == 422
             assert (await post("exit", at(outside, 60_000))).status_code == 422

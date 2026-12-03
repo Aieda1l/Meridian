@@ -55,6 +55,8 @@ def _grace_state(session: Session, now: datetime) -> dict:
     deadline = session.geofence_grace_deadline_at
     return {
         "session_id": str(session.id),
+        "server_time": now,
+        "last_observed_at": session.geofence_last_observed_at,
         "grace_deadline_at": deadline,
         "grace_period_remaining_seconds": max(0, math.ceil((deadline - now).total_seconds())) if deadline else 0,
     }
