@@ -189,6 +189,16 @@ Apple pass downloads include a content-derived ETag for conditional requests. Da
 
 The scanner records a durable local marker before sending a live scan. Definite pre-dispatch connection failures can enter the offline queue, while uncertain outcomes require manual review. An administrator can review an uncertain scan in scanner settings, verify the attendance record and audit log in the admin application, and reauthenticate to acknowledge the review after refreshing attendance. The acknowledgement is recorded locally and does not modify server attendance. If an unresolved scan has no known member identity, the scanner conservatively blocks other potentially conflicting scans until reconciliation. Preserve the local database and review records under the organization's data-retention policy.
 
+### Geofence grace periods
+
+For migration `011_geofence_grace_deadline`, stop old backend workers (including timeout jobs), pause attendance traffic, and apply the migration with the same `GEOFENCE_GRACE_PERIOD_SECONDS` value used by the retiring workers. Existing open exits are backfilled from their recorded exit time. Resume traffic only with updated workers and refresh the member application. Older member clients do not consistently send coordinates on return or identify the session, so update cached clients before relying on return reports.
+
+Grace deadlines are stored on attendance sessions and survive Redis outages and backend restarts. Repeated exits do not extend a deadline. A confirmed return before expiry cancels it. An expired deadline takes precedence over a subsequent checkout; the existing twelve-hour timeout can still close a session while its grace period is pending. Bulk administrative checkout or season rollover encountering a locked attendance row returns a conflict and must be retried. The timeout worker retries locked sessions on later runs.
+
+Updated member clients identify the attendance session and attach the location acquisition timestamp to exit and return reports. The server accepts observations from the preceding 30 seconds through 5 seconds in the future and orders them by that timestamp; the deadline itself uses server time. Device clock errors or delayed observations can prevent confirmation. Location data and timestamps remain client-reported signals, and the browser cannot guarantee background location delivery when suspended or closed. Verify native background permissions and location delivery on physical devices before release. Legacy requests without timestamps are ordered by server receipt.
+
+Downgrading 011 removes the persisted deadlines and observation ordering information. Stop all workers and attendance traffic before rollback, preserve the database and reconcile every active grace period before restoring an older worker that relies on Redis grace keys. Do not resume mixed-version workers.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

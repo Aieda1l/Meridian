@@ -43,7 +43,7 @@ from app.schemas.scanner import (
     ScanRequest,
 )
 from app.services.audit import log_event
-from app.services.checkout import close_session
+from app.services.checkout import close_session, record_geofence_checkout
 from app.services.hour_caps import evaluate_hour_caps
 from app.services.hours import compute_member_hours
 from app.services.scan_validation import validate_durable_totp, validate_nfc_payload
@@ -261,6 +261,7 @@ async def scanner_checkout(
     now = datetime.now(UTC)
 
     close_session(open_session, CheckOutMethod(body.method), now)
+    await record_geofence_checkout(db, open_session, source="scanner_checkout")
 
     # Store selfie reference if provided
     if body.selfie_base64:
@@ -555,6 +556,7 @@ async def _apply_offline_event(
         if session is None or event.timestamp < session.check_in_at:
             raise HTTPException(409, "No matching open attendance session")
         close_session(session, CheckOutMethod(event.method), event.timestamp)
+        await record_geofence_checkout(db, session, source="offline_checkout")
 
     if event.selfie_base64:
         session.selfie_url = f"selfie://{member.id}/{event.timestamp.isoformat()}"

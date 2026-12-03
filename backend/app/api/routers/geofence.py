@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
@@ -18,9 +19,8 @@ from shapely.geometry import Point, Polygon
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.redis import get_redis
 from app.core.security import get_current_member
-from app.models.geofence_zone import GeofenceZone, scanner_geofence_zones
+from app.models.geofence_zone import GeofenceZone
 from app.models.member import Member
 from app.models.session import CheckOutMethod, Session, SessionStatus
 from app.schemas.geofence import (
@@ -29,11 +29,44 @@ from app.schemas.geofence import (
     LocationDeniedRequest,
 )
 from app.services.audit import log_event
-from app.services.notifications import create_notification, notify_all_admins
+from app.services.checkout import close_session, record_geofence_checkout
+from app.services.notifications import notify_all_admins
 
 router = APIRouter(prefix="/geofence", tags=["geofence"])
 
-GRACE_KEY_PREFIX = "geofence_grace:"
+async def _open_session(
+    db: AsyncSession, member_id: UUID, session_id: UUID | None, *, lock: bool = True,
+) -> Session:
+    query = select(Session).where(
+        Session.member_id == member_id,
+        Session.status == SessionStatus.open,
+    )
+    if session_id is not None:
+        query = query.where(Session.id == session_id)
+    if lock:
+        query = query.with_for_update()
+    session = (await db.execute(query)).scalar_one_or_none()
+    if session is None:
+        raise HTTPException(status_code=404, detail="No matching active session found")
+    return session
+
+
+def _grace_state(session: Session, now: datetime) -> dict:
+    deadline = session.geofence_grace_deadline_at
+    return {
+        "session_id": str(session.id),
+        "grace_deadline_at": deadline,
+        "grace_period_remaining_seconds": max(0, math.ceil((deadline - now).total_seconds())) if deadline else 0,
+    }
+
+
+def _observation_time(observed_at: datetime | None, now: datetime) -> datetime:
+    """Bound client-supplied observation ordering to a recent time window."""
+    if observed_at is None:
+        return now  # Legacy clients are ordered by server receipt.
+    if observed_at.utcoffset() is None or not now - timedelta(seconds=30) <= observed_at <= now + timedelta(seconds=5):
+        raise HTTPException(status_code=422, detail="Location observation is stale or has an invalid clock")
+    return observed_at
 
 
 async def _get_zones_for_scanner(db: AsyncSession, scanner_id: str | None) -> list[dict]:
@@ -95,7 +128,6 @@ async def geofence_exit(
     body: GeofenceExitRequest,
     member: Member = Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
 ):
     """Report that a member has left the shop boundary."""
 
@@ -105,18 +137,7 @@ async def geofence_exit(
             detail="member_id does not match authenticated user",
         )
 
-    result = await db.execute(
-        select(Session).where(
-            Session.member_id == member.id,
-            Session.status == SessionStatus.open,
-        ).order_by(Session.check_in_at.desc()).limit(1)
-    )
-    session = result.scalars().first()
-    if session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No active session found",
-        )
+    session = await _open_session(db, member.id, body.session_id)
 
     # Validate against zones linked to the session's scanner
     zone_polygons = await _get_zones_for_scanner(db, session.scanner_id)
@@ -132,22 +153,18 @@ async def geofence_exit(
             detail="Location is within shop boundary",
         )
 
-    grace_key = f"{GRACE_KEY_PREFIX}{member.id}"
-    existing = await redis.exists(grace_key)
-    if existing:
-        ttl = await redis.ttl(grace_key)
-        return {
-            "status": "grace_period_active",
-            "grace_period_remaining_seconds": ttl,
-        }
+    now = datetime.now(timezone.utc)
+    observed_at = _observation_time(body.observed_at, now)
+    if observed_at < session.check_in_at or (session.geofence_last_observed_at is not None and observed_at <= session.geofence_last_observed_at):
+        return {"status": "stale_observation", **_grace_state(session, now)}
+    session.geofence_last_observed_at = observed_at
+    if session.geofence_grace_deadline_at is not None:
+        response = {"status": "grace_period_active", **_grace_state(session, now)}
+        await db.commit()
+        return response
 
-    await redis.set(
-        grace_key,
-        str(session.id),
-        ex=settings.GEOFENCE_GRACE_PERIOD_SECONDS,
-    )
-
-    session.geofence_exit_at = datetime.now(timezone.utc)
+    session.geofence_exit_at = now
+    session.geofence_grace_deadline_at = now + timedelta(seconds=settings.GEOFENCE_GRACE_PERIOD_SECONDS)
     await db.flush()
 
     await log_event(
@@ -175,10 +192,13 @@ async def geofence_exit(
         detail={"member_id": str(member.id), "session_id": str(session.id)},
     )
 
-    return {
+    response = {
         "status": "grace_period_started",
         "grace_period_seconds": settings.GEOFENCE_GRACE_PERIOD_SECONDS,
+        **_grace_state(session, datetime.now(timezone.utc)),
     }
+    await db.commit()
+    return response
 
 
 @router.post("/return")
@@ -186,7 +206,6 @@ async def geofence_return(
     body: GeofenceReturnRequest,
     member: Member = Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
 ):
     """Report that a member has returned during the grace period."""
 
@@ -196,118 +215,48 @@ async def geofence_return(
             detail="member_id does not match authenticated user",
         )
 
-    grace_key = f"{GRACE_KEY_PREFIX}{member.id}"
-    session_id = await redis.get(grace_key)
+    session = await _open_session(db, member.id, body.session_id)
+    zone_polygons = await _get_zones_for_scanner(db, session.scanner_id)
+    if not _is_inside_any_polygon(zone_polygons, body.latitude, body.longitude):
+        raise HTTPException(status_code=422, detail="Location is outside shop boundary; return not confirmed")
+    deadline = session.geofence_grace_deadline_at
+    now = datetime.now(timezone.utc)
+    observed_at = _observation_time(body.observed_at, now)
+    if observed_at < session.check_in_at or (session.geofence_last_observed_at is not None and observed_at <= session.geofence_last_observed_at):
+        return {"status": "stale_observation", **_grace_state(session, now)}
+    if deadline is not None and deadline <= now:
+        raise HTTPException(status_code=410, detail="Grace period has expired")
 
-    if session_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_410_GONE,
-            detail="Grace period has expired",
-        )
-
-    # CRITICAL: We DO NOT violently delete the grace_key here!
-    # If the background timeout loop iterates simultaneously, we want redis.exists(grace_key)
-    # to evaluate True to protect this session from being auto-checked out mid-transaction.
-    # The key will safely expire naturally.
-
-    result = await db.execute(
-        select(Session).where(
-            Session.member_id == member.id,
-            Session.status == SessionStatus.open,
-        ).order_by(Session.check_in_at.desc()).limit(1)
-    )
-    session = result.scalars().first()
-    if session is not None:
-        zone_polygons = await _get_zones_for_scanner(db, session.scanner_id)
-        if not _is_inside_any_polygon(zone_polygons, body.latitude, body.longitude):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Location is outside shop boundary — return not confirmed",
-            )
-        session.geofence_exit_at = None
-        await db.flush()
-
-    return {"status": "return_confirmed"}
+    session.geofence_last_observed_at = observed_at
+    session.geofence_exit_at = None
+    session.geofence_grace_deadline_at = None
+    response = {"status": "return_confirmed", **_grace_state(session, datetime.now(timezone.utc))}
+    await db.commit()
+    return response
 
 
 @router.post("/checkout")
 async def geofence_checkout(
     member: Member = Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    session_id: UUID | None = Query(None),
 ):
     """Close the member's open session after the grace period expired."""
 
-    result = await db.execute(
-        select(Session).where(
-            Session.member_id == member.id,
-            Session.status == SessionStatus.open,
-        ).order_by(Session.check_in_at.desc()).limit(1).with_for_update()
-    )
-    session = result.scalars().first()
-        
-    if session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No active session found",
-        )
+    session = await _open_session(db, member.id, session_id)
+    deadline = session.geofence_grace_deadline_at
+    if deadline is None:
+        raise HTTPException(status_code=409, detail="No geofence exit recorded for this session")
+    if deadline > datetime.now(timezone.utc):
+        raise HTTPException(status_code=409, detail="Grace period has not expired yet")
 
-    if session.geofence_exit_at is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="No geofence exit recorded for this session",
-        )
-
-    grace_key = f"{GRACE_KEY_PREFIX}{member.id}"
-    if await redis.exists(grace_key):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Grace period has not expired yet",
-        )
-
-    from app.services.checkout import close_session
-    from app.core.encryption import pgp_decrypt
-
-    close_session(session, CheckOutMethod.geofence, datetime.now(timezone.utc))
-
+    close_session(session, CheckOutMethod.geofence, deadline)
     await db.flush()
+    await record_geofence_checkout(db, session, source="member_checkout")
 
-    # Clean up any lingering grace key
-    await redis.delete(grace_key)
-
-    await log_event(
-        db,
-        event_type="geofence_checkout",
-        actor_id=member.id,
-        detail={"session_id": str(session.id)},
-    )
-
-    # Notify the student
-    await create_notification(
-        db,
-        recipient_id=member.id,
-        notification_type="geofence_checkout",
-        title="Automatically Checked Out",
-        body="You were checked out because you left the shop area.",
-        related_session_id=session.id,
-    )
-
-    # Notify admins
-    member_name = "Unknown"
-    if member.name_encrypted:
-        member_name = await pgp_decrypt(db, member.name_encrypted)
-    await notify_all_admins(
-        db,
-        notification_type="geofence_checkout",
-        title="Geofence Auto-Checkout",
-        body=f"{member_name} ({member.member_number}) was automatically checked out for leaving the shop area.",
-        detail={"member_id": str(member.id), "session_id": str(session.id)},
-    )
-
-    return {
-        "status": "checked_out",
-        "session_id": str(session.id),
-    }
+    response = {"status": "checked_out", "session_id": str(session.id)}
+    await db.commit()
+    return response
 
 
 @router.post("/location-denied")
@@ -322,6 +271,9 @@ async def report_location_denied(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="member_id does not match authenticated user",
         )
+
+    if body.session_id is not None:
+        await _open_session(db, member.id, body.session_id)
 
     from app.core.encryption import pgp_decrypt
     member_name = "Unknown"
@@ -343,6 +295,7 @@ async def report_location_denied(
         detail={"member_id": str(member.id), "member_number": member.member_number},
     )
 
+    await db.commit()
     return {"status": "reported"}
 
 
@@ -351,11 +304,16 @@ async def geofence_config(
     member: Member = Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
     scanner_id: str | None = Query(None),
+    session_id: UUID | None = Query(None),
 ):
     """Return zone polygons and grace period configuration for the PWA.
 
     If scanner_id is provided, only returns zones linked to that scanner.
     """
+    session = None
+    if session_id is not None:
+        session = await _open_session(db, member.id, session_id, lock=False)
+        scanner_id = session.scanner_id
     zone_polygons = await _get_zones_for_scanner(db, scanner_id)
 
     # Legacy: flatten all zone polygons into a single list for old clients
@@ -368,4 +326,5 @@ async def geofence_config(
         "zones": zone_polygons,
         "grace_period_seconds": settings.GEOFENCE_GRACE_PERIOD_SECONDS,
         "buffer_meters": settings.GEOFENCE_BUFFER_METERS,
+        **(_grace_state(session, datetime.now(timezone.utc)) if session else {}),
     }

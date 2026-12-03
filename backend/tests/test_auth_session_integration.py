@@ -46,7 +46,7 @@ async def test_startup_requires_auth_session_schema():
     assert url.host in {"localhost", "127.0.0.1"}
     assert url.database == "meridian_test"
 
-    from app.main import _verify_auth_session_schema, _verify_pass_replay_schema
+    from app.main import _verify_auth_session_schema, _verify_pass_replay_schema, _verify_geofence_schema
 
     try:
         async with async_session_factory() as db:
@@ -63,6 +63,12 @@ async def test_startup_requires_auth_session_schema():
                 await _verify_pass_replay_schema(db)
             await db.rollback()
             await _verify_pass_replay_schema(db)
+            await _verify_geofence_schema(db)
+            await db.execute(text("SET LOCAL search_path TO pg_catalog"))
+            with pytest.raises(RuntimeError, match="apply Alembic migrations"):
+                await _verify_geofence_schema(db)
+            await db.rollback()
+            await _verify_geofence_schema(db)
     finally:
         await engine.dispose()
 

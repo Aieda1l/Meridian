@@ -401,7 +401,7 @@ async def test_timeout_skips_session_locked_by_multi_member_offline_batch(monkey
                 # The batch holds the first session and both member locks.
                 # Timeout must skip the held session and commit the other one
                 # without waiting for the batch to release its locks.
-                closed = await asyncio.wait_for(run_auto_timeout(db, redis), 5)
+                closed = await asyncio.wait_for(run_auto_timeout(db), 5)
                 assert closed == [str(session_ids[1])]
                 await asyncio.wait_for(db.commit(), 5)
             release_batch.set()
@@ -628,6 +628,7 @@ async def test_pass_transfer_during_timeout_and_waiting_offline_checkout(monkeyp
     from app.api.routers import scanner as scanner_router
     from app.main import app
     from app.services import timeout as timeout_service
+    from app.services import checkout as checkout_service
 
     admin_id, member_id, season_id, session_id = (uuid.uuid4() for _ in range(4))
     admin_serial, member_serial = uuid.uuid4(), uuid.uuid4()
@@ -655,13 +656,14 @@ async def test_pass_transfer_during_timeout_and_waiting_offline_checkout(monkeyp
         await db.flush()
         db.add(Session(id=session_id, member_id=member_id, season_id=season_id, scanner_id=scanner_id,
                        check_in_at=now - timedelta(hours=1), check_in_method=CheckInMethod.nfc,
-                       geofence_exit_at=now - timedelta(minutes=5), status=SessionStatus.open))
+                       geofence_exit_at=now - timedelta(minutes=5),
+                       geofence_grace_deadline_at=now - timedelta(minutes=4), status=SessionStatus.open))
         await db.commit()
 
     timeout_locked = asyncio.Event()
     release_timeout = asyncio.Event()
     batch_pid = asyncio.Queue()
-    notify_admins = timeout_service.notify_all_admins
+    notify_admins = checkout_service.notify_all_admins
     apply_event = scanner_router._apply_offline_event
 
     async def pause_notifications(db, **kwargs):
@@ -675,11 +677,11 @@ async def test_pass_transfer_during_timeout_and_waiting_offline_checkout(monkeyp
 
     async def run_timeout():
         async with async_session_factory() as db:
-            closed = await timeout_service.run_auto_timeout(db, redis)
+            closed = await timeout_service.run_auto_timeout(db)
             await db.commit()
             return closed
 
-    monkeypatch.setattr(timeout_service, "notify_all_admins", pause_notifications)
+    monkeypatch.setattr(checkout_service, "notify_all_admins", pause_notifications)
     monkeypatch.setattr(scanner_router, "_apply_offline_event", observe_batch)
     event = {"event_id": str(uuid.uuid4()), "serial": str(member_serial), "method": "nfc",
              "action": "checkout", "nfc_payload": generate_nfc_payload(str(member_serial), secret),

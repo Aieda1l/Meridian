@@ -1,59 +1,17 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { useAuth } from '../context/AuthContext';
+import { useState, useEffect } from 'react';
 import { useToast } from '../context/ToastContext';
-import { useGeofence } from '../hooks/useGeofence';
+import type { OpenSession } from '../hooks/useOpenSession';
 import { apiFetch } from '../api/client';
 
-interface Session {
-  id: string;
-  check_in_at: string;
-  scanner_id: string | null;
-  status: string;
-}
-
-export default function Home() {
-  const { user } = useAuth();
+export default function Home({ openSession, fetchOpenSession }: {
+  openSession: OpenSession | null;
+  fetchOpenSession: () => Promise<void>;
+}) {
   const { toast } = useToast();
-  const [openSession, setOpenSession] = useState<Session | null>(null);
   const [elapsed, setElapsed] = useState('0:00');
   const [showSelfReport, setShowSelfReport] = useState(false);
   const [reportTime, setReportTime] = useState('');
   const [submitting, setSubmitting] = useState(false);
-
-  const prevSessionRef = useRef<Session | null>(null);
-
-  const fetchOpenSession = useCallback(async () => {
-    if (!user) return;
-    try {
-      const data = await apiFetch<{ items: Session[] }>(
-        `/members/${user.id}/sessions?status=open&page_size=1`,
-      );
-      const current = data.items.length > 0 ? data.items[0] : null;
-
-      // Detect auto-checkout: session went from open to gone
-      if (prevSessionRef.current && !current) {
-        toast.warning('You were automatically checked out.');
-      }
-      prevSessionRef.current = current;
-      setOpenSession(current);
-    } catch {
-      setOpenSession(null);
-    }
-  }, [user, toast]);
-
-  useGeofence({
-    isCheckedIn: !!openSession,
-    memberId: user?.id ?? '',
-    sessionId: openSession?.id,
-    scannerId: openSession?.scanner_id,
-    onCheckout: fetchOpenSession,
-  });
-
-  useEffect(() => {
-    fetchOpenSession();
-    const id = setInterval(fetchOpenSession, 30_000);
-    return () => clearInterval(id);
-  }, [fetchOpenSession]);
 
   // Live elapsed timer
   useEffect(() => {

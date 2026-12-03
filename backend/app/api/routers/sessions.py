@@ -14,14 +14,12 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
-from redis.asyncio import Redis
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.encryption import pgp_decrypt
-from app.core.redis import get_redis
 from app.core.security import get_current_member, require_admin
 from app.models.member import Member, MemberRole
 from app.models.session import CheckOutMethod, Session, SessionStatus
@@ -80,15 +78,18 @@ async def _session_to_detail(
     )
 
 
-async def _get_session_or_404(db: AsyncSession, session_id: uuid.UUID) -> Session:
+async def _get_session_or_404(db: AsyncSession, session_id: uuid.UUID, *, lock: bool = False) -> Session:
     """Fetch a session by UUID (eagerly loading member) or raise 404."""
     from sqlalchemy.orm import selectinload
 
-    result = await db.execute(
+    query = (
         select(Session)
         .options(selectinload(Session.member))
         .where(Session.id == session_id)
     )
+    if lock:
+        query = query.with_for_update()
+    result = await db.execute(query)
     session = result.scalar_one_or_none()
     if session is None:
         raise HTTPException(
@@ -321,7 +322,7 @@ async def self_report_checkout(
     current: Member = Depends(get_current_member),
 ):
     """Submit a self-reported checkout time for review."""
-    session = await _get_session_or_404(db, session_id)
+    session = await _get_session_or_404(db, session_id, lock=True)
 
     # Must belong to the requesting member
     if session.member_id != current.id:
@@ -342,6 +343,9 @@ async def self_report_checkout(
         )
 
     now = datetime.now(timezone.utc)
+    if (session.status == SessionStatus.open and session.geofence_grace_deadline_at is not None
+            and session.geofence_grace_deadline_at <= now):
+        raise HTTPException(status_code=409, detail="Geofence grace period has expired; contact an administrator")
 
     # checkout_at must be after check_in_at
     if body.checkout_at <= session.check_in_at:
@@ -372,7 +376,7 @@ async def self_report_checkout(
         session.check_in_at, body.checkout_at
     )
 
-    await db.flush()
+    await db.commit()
 
     return SessionApproveResponse(
         id=str(session.id),
@@ -389,7 +393,6 @@ async def self_report_checkout(
 async def auto_timeout_sessions(
     x_cron_secret: str = Header(..., alias="X-Cron-Secret"),
     db: AsyncSession = Depends(get_db),
-    redis_client: Redis = Depends(get_redis),
 ):
     """Close stale open sessions and handle geofence grace period expiry.
 
@@ -402,7 +405,8 @@ async def auto_timeout_sessions(
         )
 
     from app.services.timeout import run_auto_timeout
-    closed_ids = await run_auto_timeout(db, redis_client)
+    closed_ids = await run_auto_timeout(db)
+    await db.commit()
 
     return AutoTimeoutResponse(
         timed_out_count=len(closed_ids),

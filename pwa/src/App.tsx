@@ -3,6 +3,8 @@ import { Routes, Route, Navigate, NavLink } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider, useToast } from './context/ToastContext';
 import { apiFetch } from './api/client';
+import { useGeofence } from './hooks/useGeofence';
+import { useOpenSession } from './hooks/useOpenSession';
 import Home from './pages/Home';
 import Status from './pages/Status';
 import History from './pages/History';
@@ -15,6 +17,15 @@ function ProtectedLayout() {
   const { isAuthenticated, loading, user, logout } = useAuth();
   const { toast } = useToast();
   const [unreadCount, setUnreadCount] = useState(0);
+  const memberId = isAuthenticated ? user?.id : undefined;
+  const { openSession, fetchOpenSession } = useOpenSession(memberId);
+  useGeofence({
+    isCheckedIn: !!openSession,
+    memberId: memberId ?? '',
+    sessionId: openSession?.id,
+    scannerId: openSession?.scanner_id,
+    onCheckout: fetchOpenSession,
+  });
 
   useEffect(() => {
     if (!user) return;
@@ -60,7 +71,7 @@ function ProtectedLayout() {
       {/* Content */}
       <main className="flex-1 overflow-y-auto pb-20">
         <Routes>
-          <Route path="/" element={<Home />} />
+          <Route path="/" element={<Home openSession={openSession} fetchOpenSession={fetchOpenSession} />} />
           <Route path="/pass" element={<MyPass />} />
           <Route path="/status" element={<Status />} />
           <Route path="/history" element={<History />} />
