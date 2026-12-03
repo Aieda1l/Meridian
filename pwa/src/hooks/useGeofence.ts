@@ -1,6 +1,8 @@
 import { useEffect, useRef } from 'react';
 import { apiFetch } from '../api/client';
+import { createGeofenceReporter, createObservationClock, type GraceState } from './geofenceReporter';
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import { Geolocation } from '@capacitor/geolocation';
 
 // Using 'any' type to avoid TS errors if the community package types don't exactly align.
 const BackgroundGeolocation = registerPlugin<any>('BackgroundGeolocation');
@@ -30,6 +32,7 @@ const WebGeolocationFallback = {
               latitude: pos.coords.latitude,
               longitude: pos.coords.longitude,
               accuracy: pos.coords.accuracy,
+              time: pos.timestamp,
             },
             null,
           );
@@ -37,7 +40,7 @@ const WebGeolocationFallback = {
         (err) => {
           callback(null, err);
         },
-        { enableHighAccuracy: true, maximumAge: 10_000, timeout: 30_000 },
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 30_000 },
       );
       this._watchers.set(id, nativeId);
       resolve(id);
@@ -64,7 +67,8 @@ interface Zone {
   polygon: LatLng[];
 }
 
-interface GeofenceConfig {
+interface GeofenceConfig extends GraceState {
+  server_time: string;
   polygon: LatLng[];
   zones?: Zone[];
   grace_period_seconds: number;
@@ -140,152 +144,249 @@ function getGeolocationProvider() {
 }
 
 export function useGeofence({ isCheckedIn, memberId, sessionId, scannerId, onCheckout }: UseGeofenceOpts) {
-  const outsideCount = useRef(0);
-  const watchId = useRef<string | null>(null);
-  const configRef = useRef<GeofenceConfig | null>(null);
-  const memberIdRef = useRef(memberId);
-  const sessionIdRef = useRef(sessionId);
   const onCheckoutRef = useRef(onCheckout);
-  memberIdRef.current = memberId;
-  sessionIdRef.current = sessionId;
   onCheckoutRef.current = onCheckout;
 
   useEffect(() => {
+    if (!isCheckedIn || !memberId || !sessionId) return;
     const geo = getGeolocationProvider();
+    const controller = new AbortController();
+    let cancelled = false;
+    let watcherId: string | undefined;
+    let reporter: ReturnType<typeof createGeofenceReporter> | undefined;
+    let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let polledDeadline: string | null = null;
+    let configRetry: ReturnType<typeof setTimeout> | undefined;
+    let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
+    let reconciling = false;
+    let pendingReconciliation = false;
+    let reconciliationGeneration = 0;
+    let watcherGeneration = 0;
+    let latestPositionAt = -Infinity;
+    let outsideCount = 0;
+    let firstReading = true;
+    let permissionDeniedReported = false;
+    let outsideConfirmed = false;
 
-    if (!isCheckedIn || !memberId) {
-      outsideCount.current = 0;
-      configRef.current = null;
-      if (watchId.current != null) {
-        geo.removeWatcher({ id: watchId.current });
-        watchId.current = null;
-      }
-      return;
+    function stopPolling() {
+      if (pollTimer !== undefined) clearInterval(pollTimer);
+      pollTimer = undefined;
     }
 
-    let cancelled = false;
-    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    function pollDuringGrace(state: GraceState) {
+      if (polledDeadline === state.grace_deadline_at) return;
+      polledDeadline = state.grace_deadline_at;
+      stopPolling();
+      if (state.grace_deadline_at === null) return;
+      const interval = Math.max(1000, Math.min(15_000, state.grace_period_remaining_seconds * 1000 / 3));
+      pollTimer = setInterval(() => onCheckoutRef.current?.(), interval);
+    }
 
-    const qs = scannerId ? `?scanner_id=${encodeURIComponent(scannerId)}` : '';
-    apiFetch<GeofenceConfig>(`/geofence/config${qs}`)
-      .then((cfg) => {
-        configRef.current = cfg;
-        console.log('[Geofence] Config loaded:', cfg.zones?.length ?? 0, 'zones, grace:', cfg.grace_period_seconds, 's');
+    async function removeWatcher(id: string) {
+      try {
+        await geo.removeWatcher({ id });
+      } catch {
+        console.warn('[Geofence] Failed to remove location watcher');
+      }
+    }
 
-        const hasZones = (cfg.zones && cfg.zones.length > 0) || cfg.polygon.length >= 3;
-        if (!hasZones) {
-          console.log('[Geofence] No zones configured — skipping watch');
-          return;
+    async function loadConfig(timeoutMs: number) {
+      const request = new AbortController();
+      const abort = () => request.abort();
+      controller.signal.addEventListener('abort', abort, { once: true });
+      const timeout = setTimeout(abort, timeoutMs);
+      try {
+        if (controller.signal.aborted) throw new Error('Geofence session ended');
+        const aborted = new Promise<never>((_, reject) => {
+          request.signal.addEventListener('abort', () => reject(new Error('Geofence configuration request cancelled')), { once: true });
+        });
+        return await Promise.race([
+          apiFetch<GeofenceConfig>(`/geofence/config?session_id=${encodeURIComponent(sessionId!)}`, { signal: request.signal }),
+          aborted,
+        ]);
+      } finally {
+        clearTimeout(timeout);
+        controller.signal.removeEventListener('abort', abort);
+      }
+    }
+
+    async function start() {
+      const generation = ++watcherGeneration;
+      const isCurrent = () => !cancelled && generation === watcherGeneration;
+      let cfg: GeofenceConfig;
+      let clock: ReturnType<typeof createObservationClock>;
+      try {
+        cfg = await loadConfig(30_000);
+        if (!isCurrent()) return;
+        if (cfg.session_id !== sessionId) throw new Error('Geofence session changed');
+        clock = createObservationClock(cfg.server_time);
+      } catch {
+        if (!cancelled) {
+          console.warn('[Geofence] Failed to load configuration');
+          onCheckoutRef.current?.();
+          configRetry = setTimeout(() => void start(), 5000);
         }
+        return;
+      }
+      pollDuringGrace(cfg);
+      const hasZones = (cfg.zones && cfg.zones.some((z) => z.polygon.length >= 3)) || cfg.polygon.length >= 3;
+      if (!hasZones) {
+        configRetry = setTimeout(() => void start(), 30_000);
+        return;
+      }
+      let positionGeneration = 0;
+      latestPositionAt = -Infinity;
+      outsideCount = 0;
+      firstReading = true;
+      function observePosition(point: LatLng, accuracy: number, observedAt: number | undefined) {
+        if (!isCurrent() || !Number.isFinite(point.lat) || !Number.isFinite(point.lng) || !Number.isFinite(accuracy)) return false;
+        if (observedAt === undefined) {
+          if (!pendingReconciliation) requestReconciliation();
+          return false;
+        }
+        if (observedAt < latestPositionAt) return false;
+        latestPositionAt = observedAt;
+        const inside = isInsideAnyZone(point, cfg);
+        if (inside) {
+          outsideCount = 0;
+          outsideConfirmed = false;
+        } else if (!outsideConfirmed) {
+          outsideCount++;
+          if (outsideCount >= (firstReading ? 1 : 2)) outsideConfirmed = true;
+        }
+        firstReading = false;
+        if (!inside && !outsideConfirmed) return false;
+        const accepted = reporter?.observe({ latitude: point.lat, longitude: point.lng, accuracy_meters: accuracy, outside: !inside }, observedAt) ?? false;
+        if (accepted && pendingReconciliation) {
+          pendingReconciliation = false;
+          if (reconcileTimer !== undefined) clearTimeout(reconcileTimer);
+          reconcileTimer = undefined;
+          void startWatcher();
+        }
+        return accepted;
+      }
 
-        if (cancelled) return;
-        let isFirstReading = true;
-        let exitReported = false;
-        let permissionDeniedReported = false;
-        outsideCount.current = 0;
+      function requestReconciliation() {
+        if (!pendingReconciliation) {
+          // Invalidate all callbacks from the old watcher before re-anchoring.
+          // Keep its service alive until a replacement watcher is registered.
+          positionGeneration++;
+        }
+        latestPositionAt = Math.max(latestPositionAt, clock.now());
+        reporter?.discardPending();
+        pendingReconciliation = true;
+        reconciliationGeneration++;
+        if (reconcileTimer !== undefined) clearTimeout(reconcileTimer);
+        reconcileTimer = undefined;
+        scheduleReconciliation();
+      }
 
-        geo.addWatcher(
-          {
+      function scheduleReconciliation() {
+        if (!pendingReconciliation || !isCurrent() || reconcileTimer !== undefined || reconciling) return;
+        const requestGeneration = reconciliationGeneration;
+        reconcileTimer = setTimeout(async () => {
+          reconcileTimer = undefined;
+          reconciling = true;
+          try {
+            const updated = await loadConfig(10_000);
+            if (!isCurrent() || !pendingReconciliation || requestGeneration !== reconciliationGeneration) return;
+            if (updated.session_id !== sessionId) throw new Error('Geofence session changed');
+            cfg = updated;
+            clock.synchronize(cfg.server_time);
+            pollDuringGrace(cfg);
+            if (!(cfg.zones?.some((zone) => zone.polygon.length >= 3) || cfg.polygon.length >= 3)) return;
+            const convertFresh = clock.beginFreshAcquisition();
+            const fix = await Geolocation.getCurrentPosition({ enableHighAccuracy: true, maximumAge: 0, timeout: 5000 });
+            if (pendingReconciliation && requestGeneration === reconciliationGeneration) {
+              observePosition({ lat: fix.coords.latitude, lng: fix.coords.longitude }, fix.coords.accuracy, convertFresh(fix.timestamp));
+            }
+          } catch {
+            if (!cancelled) console.warn('[Geofence] Fresh location unavailable');
+          } finally {
+            if (isCurrent()) reconciling = false;
+            scheduleReconciliation();
+          }
+        }, 1000);
+      }
+
+      reporter = createGeofenceReporter({
+        memberId, sessionId: sessionId!,
+        initialState: cfg,
+        now: clock.now,
+        toServerTime: clock.toServerTime,
+        report: (action, body, signal) => apiFetch<GraceState>(`/geofence/${action}`, {
+          method: 'POST', body: JSON.stringify(body), signal,
+        }),
+        onState: (state) => {
+          if (state.server_time) clock.synchronize(state.server_time);
+          pollDuringGrace(state);
+        },
+        onReconcile: requestReconciliation,
+        onFailure: () => {
+          console.warn('[Geofence] Failed to report location transition');
+          onCheckoutRef.current?.();
+        },
+      });
+      outsideConfirmed = cfg.grace_deadline_at !== null;
+      async function startWatcher() {
+        const positionEpoch = ++positionGeneration;
+        const previousWatcher = watcherId;
+        try {
+          const id = await geo.addWatcher({
             backgroundMessage: 'Meridian is tracking your shop attendance.',
             backgroundTitle: 'Meridian Tracking Active',
             requestPermissions: true,
             stale: false,
             distanceFilter: 10,
-          },
-          (position: any, err: any) => {
+          }, (position: any, err: any) => {
+            if (!isCurrent() || positionEpoch !== positionGeneration || pendingReconciliation) return;
             if (err) {
-              console.warn('[Geofence] Geolocation error:', err);
-              // Report location permission denial to backend (code 1 = PERMISSION_DENIED)
-              if (err.code === 1 && !permissionDeniedReported) {
+              console.warn('[Geofence] Location unavailable');
+              if ((err.code === 1 || err.code === 'NOT_AUTHORIZED') && !permissionDeniedReported) {
                 permissionDeniedReported = true;
                 apiFetch('/geofence/location-denied', {
-                  method: 'POST',
-                  body: JSON.stringify({ member_id: memberIdRef.current }),
-                }).catch((e) => console.warn('[Geofence] Failed to report permission denial:', e));
+                  method: 'POST', body: JSON.stringify({ member_id: memberId, session_id: sessionId }),
+                  signal: controller.signal,
+                }).catch(() => console.warn('[Geofence] Failed to report permission denial'));
               }
               return;
             }
             if (!position) return;
-            if (!configRef.current) return;
-            const point: LatLng = {
-              lat: position.latitude,
-              lng: position.longitude,
-            };
-            const inside = isInsideAnyZone(point, configRef.current);
-
-            console.log(
-              '[Geofence] Position:', point.lat?.toFixed(5), point.lng?.toFixed(5),
-              '| Inside:', inside,
-              '| Exit reported:', exitReported,
-            );
-
-            if (!inside) {
-              if (exitReported) return;
-              outsideCount.current++;
-              const threshold = isFirstReading ? 1 : 2;
-              isFirstReading = false;
-              if (outsideCount.current >= threshold) {
-                console.log('[Geofence] Triggering exit report');
-                exitReported = true;
-                outsideCount.current = 0;
-                apiFetch('/geofence/exit', {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    member_id: memberIdRef.current,
-                    latitude: point.lat,
-                    longitude: point.lng,
-                    accuracy_meters: position.accuracy || 10,
-                  }),
-                })
-                  .then(() => {
-                    console.log('[Geofence] Exit reported — backend will auto-checkout after grace period');
-                    if (pollTimer) clearInterval(pollTimer);
-                    const grace = configRef.current?.grace_period_seconds ?? 90;
-                    pollTimer = setInterval(() => {
-                      onCheckoutRef.current?.();
-                    }, Math.min(grace * 1000 / 3, 15_000));
-                  })
-                  .catch((error) => {
-                    console.warn('[Geofence] Exit report failed:', error);
-                    exitReported = false; // allow retry
-                  });
-              }
-            } else {
-              isFirstReading = false;
-              outsideCount.current = 0;
-              if (exitReported) {
-                console.log('[Geofence] Returned inside — cancelling exit');
-                exitReported = false;
-                if (pollTimer) {
-                  clearInterval(pollTimer);
-                  pollTimer = null;
-                }
-                apiFetch('/geofence/return', {
-                  method: 'POST',
-                  body: JSON.stringify({ member_id: memberIdRef.current }),
-                }).catch((error) => console.warn('[Geofence] Return report failed:', error));
-              }
-            }
+            observePosition({ lat: position.latitude, lng: position.longitude }, position.accuracy ?? 10,
+              typeof position.time === 'number' ? clock.fromDeviceTime(position.time) : undefined);
+          });
+          if (!isCurrent() || positionEpoch !== positionGeneration) await removeWatcher(id);
+          else {
+            watcherId = id;
+            if (previousWatcher !== undefined) await removeWatcher(previousWatcher);
           }
-        ).then((id: string) => {
-          if (cancelled) {
-            geo.removeWatcher({ id });
-          } else {
-            watchId.current = id;
+        } catch {
+          if (isCurrent() && positionEpoch === positionGeneration) {
+            console.warn('[Geofence] Failed to start location watcher');
+            watcherGeneration++;
+            reporter?.stop();
+            pendingReconciliation = false;
+            if (reconcileTimer !== undefined) clearTimeout(reconcileTimer);
+            reconcileTimer = undefined;
+            reconciling = false;
+            if (previousWatcher !== undefined) void removeWatcher(previousWatcher);
+            watcherId = undefined;
+            configRetry = setTimeout(() => void start(), 5000);
           }
-        });
-      })
-      .catch((err) => {
-        console.warn('[Geofence] Failed to load config:', err);
-      });
+        }
+      }
+      await startWatcher();
+    }
 
+    void start();
     return () => {
       cancelled = true;
-      if (pollTimer) clearInterval(pollTimer);
-      if (watchId.current != null) {
-        geo.removeWatcher({ id: watchId.current });
-        watchId.current = null;
-      }
+      controller.abort();
+      reporter?.stop();
+      stopPolling();
+      if (configRetry !== undefined) clearTimeout(configRetry);
+      if (reconcileTimer !== undefined) clearTimeout(reconcileTimer);
+      if (watcherId !== undefined) void removeWatcher(watcherId);
     };
-  }, [isCheckedIn, memberId, scannerId]);
+  }, [isCheckedIn, memberId, sessionId, scannerId]);
 }

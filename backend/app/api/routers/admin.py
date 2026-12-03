@@ -29,6 +29,7 @@ import pyotp
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import and_, func, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -58,6 +59,20 @@ from app.services.audit import log_event
 from app.services.export import generate_csv, generate_pdf
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+
+
+async def _lock_open_sessions(db: AsyncSession, *filters) -> list[Session]:
+    # Offline batches may hold attendance rows in event order. Fail atomically
+    # on contention rather than waiting while holding other rows.
+    try:
+        result = await db.execute(select(Session).where(
+            Session.status == SessionStatus.open, *filters,
+        ).order_by(Session.id).with_for_update(nowait=True))
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) == "55P03":
+            raise HTTPException(status_code=409, detail="Attendance is being updated. Please retry.") from exc
+        raise
+    return list(result.scalars().all())
 
 
 # ---------------------------------------------------------------------------
@@ -199,19 +214,12 @@ async def create_season(
         old_season.is_active = False
 
         # Close all open sessions from the old season
-        open_sessions_result = await db.execute(
-            select(Session).where(
-                and_(
-                    Session.season_id == old_season.id,
-                    Session.status == SessionStatus.open,
-                )
-            )
-        )
-        open_sessions = open_sessions_result.scalars().all()
+        open_sessions = await _lock_open_sessions(db, Session.season_id == old_season.id)
         now = datetime.now(timezone.utc)
-        from app.services.checkout import close_session
+        from app.services.checkout import close_session, record_geofence_checkout
         for sess in open_sessions:
             close_session(sess, CheckOutMethod.auto_timeout, now, flag_reason="season_rollover")
+            await record_geofence_checkout(db, sess, source="season_rollover")
 
     # Create new season
     new_season = Season(
@@ -238,6 +246,7 @@ async def create_season(
 
     await db.flush()
     await db.refresh(new_season)
+    await db.commit()
 
     return SeasonOut(
         id=str(new_season.id),
@@ -314,7 +323,7 @@ async def force_checkout_session(
     db: AsyncSession = Depends(get_db),
 ) -> ForceCheckoutResponse:
     """Force-checkout an open session. Admin only."""
-    result = await db.execute(select(Session).where(Session.id == session_id))
+    result = await db.execute(select(Session).where(Session.id == session_id).with_for_update())
     session = result.scalar_one_or_none()
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
@@ -326,8 +335,9 @@ async def force_checkout_session(
         )
 
     now = datetime.now(timezone.utc)
-    from app.services.checkout import close_session
+    from app.services.checkout import close_session, record_geofence_checkout
     close_session(session, CheckOutMethod.admin, now)
+    await record_geofence_checkout(db, session, source="admin_force_checkout")
 
     await db.flush()
 
@@ -340,7 +350,7 @@ async def force_checkout_session(
         ip_address=request.client.host if request.client else None,
     )
 
-    await db.flush()
+    await db.commit()
 
     return ForceCheckoutResponse(
         session_id=str(session.id),
@@ -369,7 +379,7 @@ async def edit_session(
     """
     from app.services.checkout import calculate_duration_minutes
 
-    result = await db.execute(select(Session).where(Session.id == session_id))
+    result = await db.execute(select(Session).where(Session.id == session_id).with_for_update())
     session = result.scalar_one_or_none()
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
@@ -386,12 +396,22 @@ async def edit_session(
     if body.check_out_at is not None:
         session.check_out_at = body.check_out_at
     if body.status is not None:
+        was_open = session.status == SessionStatus.open
         session.status = SessionStatus(body.status)
         # If admin explicitly reopens, clear checkout fields
         if session.status == SessionStatus.open:
             session.check_out_at = None
             session.check_out_method = None
             session.duration_minutes = None
+            if not was_open:
+                session.geofence_exit_at = None
+                session.geofence_grace_deadline_at = None
+                session.geofence_last_observed_at = datetime.now(timezone.utc)
+
+    # An active grace deadline must remain after the check-in it belongs to.
+    if (session.status == SessionStatus.open and session.geofence_exit_at is not None
+            and session.check_in_at > session.geofence_exit_at):
+        raise HTTPException(status_code=400, detail="check_in_at must precede the active geofence exit")
 
     # Validate ordering
     if session.check_out_at is not None and session.check_in_at is not None:
@@ -433,7 +453,7 @@ async def edit_session(
         ip_address=request.client.host if request.client else None,
     )
 
-    await db.flush()
+    await db.commit()
 
     return {
         "session_id": str(session.id),
@@ -455,17 +475,15 @@ async def checkout_all_sessions(
     db: AsyncSession = Depends(get_db),
 ) -> CheckoutAllResponse:
     """Close all currently open sessions. Admin only."""
-    result = await db.execute(
-        select(Session).where(Session.status == SessionStatus.open)
-    )
-    open_sessions = result.scalars().all()
+    open_sessions = await _lock_open_sessions(db)
 
     now = datetime.now(timezone.utc)
     closed_ids: list[str] = []
 
-    from app.services.checkout import close_session
+    from app.services.checkout import close_session, record_geofence_checkout
     for sess in open_sessions:
         close_session(sess, CheckOutMethod.admin, now)
+        await record_geofence_checkout(db, sess, source="admin_checkout_all")
         closed_ids.append(str(sess.id))
 
     await db.flush()
@@ -479,7 +497,7 @@ async def checkout_all_sessions(
         ip_address=request.client.host if request.client else None,
     )
 
-    await db.flush()
+    await db.commit()
 
     return CheckoutAllResponse(closed_count=len(closed_ids), session_ids=closed_ids)
 

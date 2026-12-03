@@ -16,7 +16,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.routers.admin import router as admin_router
 from app.api.routers.auth import router as auth_router
-from app.api.routers.geofence import GRACE_KEY_PREFIX as GEO_GRACE_PREFIX
 from app.api.routers.geofence import router as geofence_router
 from app.api.routers.members import router as members_router
 from app.api.routers.passes import router as passes_router
@@ -30,6 +29,7 @@ from app.core.redis import redis as redis_client
 from app.models.auth_session import AuthSession
 from app.models.member import Member
 from app.models.qr_replay import QRReplay, QRReplayEpoch
+from app.models.session import Session
 from app.services.audit import log_event
 
 logger = logging.getLogger("meridian.autotimeout")
@@ -49,7 +49,7 @@ async def _auto_timeout_loop():
         await asyncio.sleep(current_interval)
         try:
             async with async_session_factory() as db:
-                await run_auto_timeout(db, redis_client)
+                await run_auto_timeout(db)
                 await db.commit()
             current_interval = AUTOTIMEOUT_INTERVAL  # Reset on success
         except Exception:
@@ -80,6 +80,13 @@ async def _verify_pass_replay_schema(db: AsyncSession) -> None:
         raise RuntimeError("Pass/replay schema unavailable; apply Alembic migrations before starting the backend.") from exc
 
 
+async def _verify_geofence_schema(db: AsyncSession) -> None:
+    try:
+        await db.execute(select(Session.geofence_grace_deadline_at, Session.geofence_last_observed_at).limit(0))
+    except SQLAlchemyError as exc:
+        raise RuntimeError("Geofence schema unavailable; apply Alembic migrations before starting the backend.") from exc
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application startup/shutdown lifecycle."""
@@ -87,6 +94,7 @@ async def lifespan(app: FastAPI):
     async with async_session_factory() as db:
         await _verify_auth_session_schema(db)
         await _verify_pass_replay_schema(db)
+        await _verify_geofence_schema(db)
     await redis_client.ping()
     task = asyncio.create_task(_auto_timeout_loop())
     yield

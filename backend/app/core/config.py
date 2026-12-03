@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -99,7 +99,7 @@ class Settings(BaseSettings):
         return v
 
     GEOFENCE_BUFFER_METERS: int = 150
-    GEOFENCE_GRACE_PERIOD_SECONDS: int = 90
+    GEOFENCE_GRACE_PERIOD_SECONDS: int = Field(90, gt=0)
 
     @property
     def cors_origins_list(self) -> list[str]:

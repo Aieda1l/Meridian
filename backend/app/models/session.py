@@ -80,6 +80,12 @@ class Session(TimestampMixin, Base):
     geofence_exit_at: Mapped[Optional[datetime]] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
+    geofence_grace_deadline_at: Mapped[Optional[datetime]] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    geofence_last_observed_at: Mapped[Optional[datetime]] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
 
     # Relationships
     member: Mapped["Member"] = relationship(back_populates="sessions")

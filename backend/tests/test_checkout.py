@@ -19,6 +19,7 @@ def make_session(*, status: SessionStatus = SessionStatus.open):
         check_out_method=None,
         duration_minutes=None,
         flag_reason=None,
+        geofence_grace_deadline_at=None,
     )
 
 
@@ -73,3 +74,23 @@ def test_close_session_rejects_non_open_session() -> None:
             CheckOutMethod.admin,
             session.check_in_at + timedelta(minutes=10),
         )
+
+
+@pytest.mark.parametrize("method", [CheckOutMethod.admin, CheckOutMethod.qr, CheckOutMethod.nfc, CheckOutMethod.auto_timeout])
+def test_expired_geofence_deadline_caps_checkout(method) -> None:
+    session = make_session()
+    deadline = session.check_in_at + timedelta(minutes=45)
+    session.geofence_grace_deadline_at = deadline
+    close_session(session, method, deadline + timedelta(minutes=2))
+    assert session.check_out_at == deadline
+    assert session.check_out_method is CheckOutMethod.geofence
+    assert session.duration_minutes == 45
+
+
+def test_checkout_before_geofence_deadline_preserves_event_time() -> None:
+    session = make_session()
+    checkout = session.check_in_at + timedelta(minutes=44)
+    session.geofence_grace_deadline_at = checkout + timedelta(minutes=1)
+    close_session(session, CheckOutMethod.nfc, checkout)
+    assert session.check_out_at == checkout
+    assert session.check_out_method is CheckOutMethod.nfc
