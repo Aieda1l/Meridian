@@ -26,8 +26,8 @@ jobs:
       - name: Test shared API authentication
         if: matrix.app == 'admin'
         run: node --experimental-strip-types --test ../shared/auth-client/apiClient.test.mjs
-      - name: Test geofence reporting
+      - name: Test geofence reporting and attendance polling
         if: matrix.app == 'pwa'
-        run: node --experimental-strip-types --test src/hooks/geofenceReporter.test.mjs
+        run: node --experimental-strip-types --test src/hooks/geofenceReporter.test.mjs src/hooks/openSessionPoller.test.mjs
       - name: Type check and build
         run: npm run build

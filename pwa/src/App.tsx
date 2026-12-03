@@ -18,13 +18,13 @@ function ProtectedLayout() {
   const { toast } = useToast();
   const [unreadCount, setUnreadCount] = useState(0);
   const memberId = isAuthenticated ? user?.id : undefined;
-  const { openSession, fetchOpenSession } = useOpenSession(memberId);
+  const { openSession, fetchOpenSession, pollOpenSession } = useOpenSession(memberId);
   useGeofence({
     isCheckedIn: !!openSession,
     memberId: memberId ?? '',
     sessionId: openSession?.id,
     scannerId: openSession?.scanner_id,
-    onCheckout: fetchOpenSession,
+    onCheckout: pollOpenSession,
   });
 
   useEffect(() => {

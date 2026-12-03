@@ -26,19 +26,24 @@ interface ReporterOptions {
 }
 
 export function createGeofenceReporter({ memberId, sessionId, report, onState, onFailure, retryMs = 2000, requestTimeoutMs = 10_000 }: ReporterOptions) {
-  let pending: { reading: GeofenceReading; observedAt: number } | undefined;
+  const pending: { reading: GeofenceReading; observedAt: number }[] = [];
   let stopped = false;
   let inFlight = false;
   let latestObservedAt = -Infinity;
+  let lastWallTime = Date.now();
+  let lastMonotonicTime = performance.now();
+  let clockGeneration = 0;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let controller: AbortController | undefined;
 
   async function drain() {
-    if (stopped || inFlight || retryTimer !== undefined || !pending) return;
-    const observation = pending;
-    pending = undefined;
+    if (stopped || inFlight || retryTimer !== undefined) return;
+    const now = Date.now();
+    while (pending.length && now - pending[0].observedAt > 30_000) pending.shift();
+    const observation = pending.shift();
+    if (!observation) return;
     const { outside, ...location } = observation.reading;
-    if (Date.now() - observation.observedAt > 30_000) return;
+    const generation = clockGeneration;
     inFlight = true;
     controller = new AbortController();
     const requestController = controller;
@@ -54,14 +59,16 @@ export function createGeofenceReporter({ memberId, sessionId, report, onState, o
         }, requestController.signal),
         aborted,
       ]);
-      if (stopped) return;
+      if (stopped || generation !== clockGeneration) return;
       if (state.session_id !== sessionId) throw new Error('Geofence session changed');
       onState(state);
     } catch {
-      if (stopped) return;
-      // A lost response may mean the transition committed. Reconcile using the
-      // newest observation, even if it matches the previous acknowledged state.
-      pending ??= observation;
+      if (stopped || generation !== clockGeneration) return;
+      // A later return can reconcile an uncertain exit. An uncertain return
+      // must precede a subsequent exit so it can cancel the original deadline.
+      if (!pending.length || (!outside && pending[0].reading.outside)) {
+        pending.unshift(observation);
+      }
       onFailure();
       retryTimer = setTimeout(() => {
         retryTimer = undefined;
@@ -78,15 +85,33 @@ export function createGeofenceReporter({ memberId, sessionId, report, onState, o
   return {
     observe(reading: GeofenceReading, observedAt = Date.now()) {
       if (stopped) return;
+      const now = Date.now();
+      const monotonic = performance.now();
+      if (now < lastWallTime || now - lastWallTime < monotonic - lastMonotonicTime - 1000) {
+        // Discard observations from the old clock epoch, including a failed
+        // in-flight request, rather than suppressing newly acquired fixes.
+        clockGeneration++;
+        latestObservedAt = -Infinity;
+        pending.length = 0;
+        if (retryTimer !== undefined) clearTimeout(retryTimer);
+        retryTimer = undefined;
+        controller?.abort();
+      }
+      lastWallTime = now;
+      lastMonotonicTime = monotonic;
+      if (observedAt < now - 30_000 || observedAt > now + 5_000) return;
       if (!Number.isFinite(observedAt) || observedAt < latestObservedAt) return;
       latestObservedAt = observedAt;
-      pending = { reading, observedAt };
+      // Coalesce repeated readings on one side, retaining each transition.
+      while (pending.length && now - pending[0].observedAt > 30_000) pending.shift();
+      if (pending[pending.length - 1]?.reading.outside === reading.outside) pending.pop();
+      pending.push({ reading, observedAt });
       void drain();
     },
     stop() {
       stopped = true;
       controller?.abort();
-      pending = undefined;
+      pending.length = 0;
       if (retryTimer !== undefined) clearTimeout(retryTimer);
     },
   };

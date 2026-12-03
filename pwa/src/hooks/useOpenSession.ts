@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../api/client';
 import { useToast } from '../context/ToastContext';
+import { createOpenSessionPoller } from './openSessionPoller';
 
 export interface OpenSession {
   id: string;
@@ -15,44 +16,54 @@ export function useOpenSession(memberId: string | undefined) {
   toastRef.current = toast;
   const [attendance, setAttendance] = useState<{ memberId: string; session: OpenSession | null }>();
   const previous = useRef<typeof attendance>();
-  const requestId = useRef(0);
+  const pollerRef = useRef<{ memberId: string; poller: ReturnType<typeof createOpenSessionPoller<{ items: OpenSession[] }>> }>();
   const activeMember = useRef(memberId);
   activeMember.current = memberId;
 
   const fetchOpenSession = useCallback(async () => {
-    if (!memberId || activeMember.current !== memberId) return;
-    const request = ++requestId.current;
-    try {
-      const data = await apiFetch<{ items: OpenSession[] }>(
-        `/members/${memberId}/sessions?status=open&page_size=1`,
-      );
-      if (request !== requestId.current || activeMember.current !== memberId) return;
-      const session = data.items[0] ?? null;
-      if (previous.current?.memberId === memberId && previous.current.session && !session) {
-        toastRef.current.warning('You were automatically checked out.');
-      }
-      const current = { memberId, session };
-      previous.current = current;
-      setAttendance(current);
-    } catch {
-      // A transient API failure does not establish that attendance ended.
+    const current = pollerRef.current;
+    if (current && current.memberId === memberId && activeMember.current === memberId) {
+      await current.poller.refresh();
+    }
+  }, [memberId]);
+
+  const pollOpenSession = useCallback(() => {
+    const current = pollerRef.current;
+    if (current && current.memberId === memberId && activeMember.current === memberId) {
+      void current.poller.poll();
     }
   }, [memberId]);
 
   useEffect(() => {
     if (!memberId) return;
-    void fetchOpenSession();
-    const id = setInterval(fetchOpenSession, 30_000);
+    const poller = createOpenSessionPoller(
+      (signal) => apiFetch<{ items: OpenSession[] }>(`/members/${memberId}/sessions?status=open&page_size=1`, { signal }),
+      (data) => {
+        if (activeMember.current !== memberId) return;
+        const session = data.items[0] ?? null;
+        if (previous.current?.memberId === memberId && previous.current.session && !session) {
+          toastRef.current.warning('You were automatically checked out.');
+        }
+        const current = { memberId, session };
+        previous.current = current;
+        setAttendance(current);
+      },
+    );
+    pollerRef.current = { memberId, poller };
+    void poller.poll();
+    const id = setInterval(poller.poll, 30_000);
     return () => {
       clearInterval(id);
-      requestId.current++;
+      poller.stop();
+      pollerRef.current = undefined;
       previous.current = undefined;
       setAttendance(undefined);
     };
-  }, [memberId, fetchOpenSession]);
+  }, [memberId]);
 
   return {
     openSession: attendance?.memberId === memberId ? attendance?.session ?? null : null,
     fetchOpenSession,
+    pollOpenSession,
   };
 }

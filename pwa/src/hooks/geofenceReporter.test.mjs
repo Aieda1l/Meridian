@@ -127,3 +127,62 @@ test('stopping a stale session aborts its request and ignores delayed results', 
   assert.deepEqual(states, []);
   assert.deepEqual(failures, []);
 });
+
+test('queued returns survive subsequent exits while a report is in flight', async (t) => {
+  const { reporter, calls } = harness();
+  t.after(() => reporter.stop());
+  const now = Date.now();
+  reporter.observe(outside, now);
+  reporter.observe(inside, now + 1);
+  reporter.observe(inside, now + 2);
+  reporter.observe(outside, now + 3);
+  reporter.observe(inside, now + 4);
+  for (const expected of ['exit', 'return', 'exit', 'return']) {
+    const call = calls.at(-1);
+    assert.equal(call.action, expected);
+    call.resolve(state(expected === 'exit'));
+    await tick();
+  }
+  assert.equal(calls.length, 4);
+  assert.equal(calls[1].body.observed_at, new Date(now + 2).toISOString());
+});
+
+test('a failed return is retried before a queued exit', async (t) => {
+  const { reporter, calls } = harness();
+  t.after(() => reporter.stop());
+  const now = Date.now();
+  reporter.observe(inside, now);
+  reporter.observe(outside, now + 1);
+  calls[0].reject(new Error('network'));
+  for (let i = 0; calls.length < 2 && i < 50; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  assert.equal(calls[1].action, 'return');
+  assert.deepEqual(calls[1].body, calls[0].body);
+  calls[1].resolve(state(false));
+  await tick();
+  assert.equal(calls[2].action, 'exit');
+});
+
+test('future fixes are rejected and backward clock corrections reset the local watermark', async (t) => {
+  const originalNow = Date.now;
+  let now = originalNow();
+  Date.now = () => now;
+  t.after(() => { Date.now = originalNow; });
+  const { reporter, calls, states } = harness();
+  t.after(() => reporter.stop());
+  reporter.observe(outside, now + 60_000);
+  assert.equal(calls.length, 0);
+  reporter.observe(outside, now);
+  now -= 10_000;
+  reporter.observe(inside, now);
+  assert.equal(calls[0].signal.aborted, true);
+  await tick();
+  assert.equal(calls[1].action, 'return');
+  calls[0].resolve(state(true));
+  calls[1].resolve(state(false));
+  await tick();
+  assert.deepEqual(states, [state(false)]);
+  reporter.observe(outside, now - 1);
+  assert.equal(calls.length, 2);
+});
