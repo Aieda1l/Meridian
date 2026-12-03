@@ -36,8 +36,22 @@ interface ReporterOptions {
 // Keep acquisition ordering and retry age on the document's monotonic clock.
 // The server sample at reception gives a conservative timestamp for freshness
 // validation. Cross-document ordering is enforced by the server watermark.
-export function createObservationClock(serverTime: string) {
-  const now = () => Math.floor(performance.timeOrigin + performance.now());
+export function createObservationClock(
+  serverTime: string,
+  now = () => Math.floor(performance.timeOrigin + performance.now()),
+  wallNow = () => Date.now(),
+) {
+  let anchor = { monotonic: now(), wall: wallNow() };
+  let minimumWatcherTime = -Infinity;
+  const clockToleranceMs = 250;
+  function convert(deviceTime: number, sample: typeof anchor, minimum = -Infinity) {
+    const current = now();
+    const elapsed = current - sample.monotonic;
+    if (Math.abs(wallNow() - sample.wall - elapsed) > clockToleranceMs) return undefined;
+    const observedAt = sample.monotonic + deviceTime - sample.wall;
+    if (!Number.isFinite(observedAt) || observedAt < minimum || observedAt < current - 30_000 || observedAt > current + clockToleranceMs) return undefined;
+    return Math.min(observedAt, current);
+  }
   function offsetFrom(sample: string) {
     const serverNow = Date.parse(sample);
     if (!Number.isFinite(serverNow)) throw new Error('Invalid geofence server time');
@@ -51,9 +65,21 @@ export function createObservationClock(serverTime: string) {
       offset = offsetFrom(serverTime);
     },
     fromDeviceTime(deviceTime: number) {
-      const age = Date.now() - deviceTime;
-      if (!Number.isFinite(age) || age < -5000 || age > 30_000) return undefined;
-      return now() - Math.max(0, age);
+      return convert(deviceTime, anchor, minimumWatcherTime);
+    },
+    // Re-anchor only through a new, uncached acquisition. A delayed watcher
+    // callback must never establish a new wall-clock epoch after a correction.
+    beginFreshAcquisition() {
+      const sample = { monotonic: now(), wall: wallNow() };
+      return (deviceTime: number) => {
+        if (deviceTime > wallNow()) return undefined;
+        const observedAt = convert(deviceTime, sample, sample.monotonic);
+        if (observedAt !== undefined) {
+          anchor = sample;
+          minimumWatcherTime = observedAt;
+        }
+        return observedAt;
+      };
     },
   };
 }
@@ -63,13 +89,19 @@ export function createGeofenceReporter({ memberId, sessionId, report, onState, o
   let lastState = initialState;
   let stopped = false;
   let inFlight = false;
+  let acquisitionGeneration = 0;
   let latestObservedAt = -Infinity;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let controller: AbortController | undefined;
 
-  function reconcile() {
+  function discardPending() {
+    acquisitionGeneration++;
     pending.length = 0;
     latestObservedAt = Math.max(latestObservedAt, now());
+  }
+
+  function reconcile() {
+    discardPending();
     onReconcile(lastState);
   }
 
@@ -81,6 +113,7 @@ export function createGeofenceReporter({ memberId, sessionId, report, onState, o
     }
     const observation = pending.shift();
     if (!observation) return;
+    const generation = acquisitionGeneration;
     const { outside, ...location } = observation.reading;
     inFlight = true;
     controller = new AbortController();
@@ -102,13 +135,14 @@ export function createGeofenceReporter({ memberId, sessionId, report, onState, o
       if (state.session_id !== sessionId) throw new Error('Geofence session changed');
       lastState = state;
       onState(state);
-      if (state.status === 'observation_conflict' || state.status === 'invalid_observation_clock' || state.status === 'stale_observation') {
+      if (state.status === 'observation_conflict' || state.status === 'invalid_observation_clock' || state.status === 'stale_observation' || state.status === 'location_classification_conflict') {
         // Another document advanced the revision, or the timestamp cannot be
         // trusted. Queued fixes were acquired against the superseded state.
         reconcile();
       }
     } catch {
       if (stopped) return;
+      if (generation !== acquisitionGeneration) return;
       // A later return can reconcile an uncertain exit. An uncertain return
       // must precede a subsequent exit so it can cancel the original deadline.
       if (!pending.length || (!outside && pending[0].reading.outside)) {
@@ -128,6 +162,7 @@ export function createGeofenceReporter({ memberId, sessionId, report, onState, o
   }
 
   return {
+    discardPending,
     observe(reading: GeofenceReading, observedAt = now()) {
       if (stopped) return false;
       const currentTime = now();

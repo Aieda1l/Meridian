@@ -214,6 +214,12 @@ async def test_geofence_deadline_lifecycle(monkeypatch):
             assert invalid.json()["status"] == "invalid_observation_clock"
             assert invalid.json()["last_observed_at"] == revision
             assert invalid.json()["grace_deadline_at"] == config["grace_deadline_at"]
+            for action, point in [("exit", inside), ("return", outside)]:
+                mismatched = await post(action, dict(at(point, 600), expected_last_observed_at=revision))
+                assert mismatched.status_code == 200, mismatched.text
+                assert mismatched.json()["status"] == "location_classification_conflict"
+                assert mismatched.json()["last_observed_at"] == revision
+                assert mismatched.json()["grace_deadline_at"] == config["grace_deadline_at"]
             accepted = await post("return", dict(at(inside, 600), expected_last_observed_at=revision))
             assert accepted.status_code == 200, accepted.text
             returned = accepted.json()

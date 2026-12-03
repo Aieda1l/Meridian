@@ -99,6 +99,17 @@ def _ordered_observation(
     return observed_at
 
 
+def _classification_conflict(body: GeofenceExitRequest | GeofenceReturnRequest, session: Session, detail: str) -> dict:
+    if "expected_last_observed_at" not in body.model_fields_set:
+        raise HTTPException(status_code=422, detail=detail)
+    now = datetime.now(timezone.utc)
+    result = _ordered_observation(body, session, now)
+    return {
+        "status": result if isinstance(result, str) else "location_classification_conflict",
+        **_grace_state(session, now),
+    }
+
+
 async def _get_zones_for_scanner(db: AsyncSession, scanner_id: str | None) -> list[dict]:
     """Fetch zone polygons linked to a specific scanner.
 
@@ -172,16 +183,10 @@ async def geofence_exit(
     # Validate against zones linked to the session's scanner
     zone_polygons = await _get_zones_for_scanner(db, session.scanner_id)
     if not zone_polygons:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="No geofence zones configured",
-        )
+        return _classification_conflict(body, session, "No geofence zones configured")
 
     if _is_inside_any_polygon(zone_polygons, body.latitude, body.longitude):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Location is within shop boundary",
-        )
+        return _classification_conflict(body, session, "Location is within shop boundary")
 
     now = datetime.now(timezone.utc)
     observed_at = _ordered_observation(body, session, now)
@@ -248,7 +253,7 @@ async def geofence_return(
     session = await _open_session(db, member.id, body.session_id)
     zone_polygons = await _get_zones_for_scanner(db, session.scanner_id)
     if not _is_inside_any_polygon(zone_polygons, body.latitude, body.longitude):
-        raise HTTPException(status_code=422, detail="Location is outside shop boundary; return not confirmed")
+        return _classification_conflict(body, session, "Location is outside shop boundary; return not confirmed")
     deadline = session.geofence_grace_deadline_at
     now = datetime.now(timezone.utc)
     observed_at = _ordered_observation(body, session, now)

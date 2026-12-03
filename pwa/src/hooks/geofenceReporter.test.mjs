@@ -54,8 +54,10 @@ test('exit and return are serialized, session-scoped, and include actual coordin
   assert.equal(calls[2].action, 'exit');
 });
 
-test('lost exit acknowledgement reconciles using the newest reading', async (t) => {
-  const { reporter, calls, failures } = harness();
+test('lost committed exit acknowledgement conflicts, then reconciles using a fresh reading', async (t) => {
+  let now = Date.now();
+  const reconciliations = [];
+  const { reporter, calls, failures } = harness({ now: () => now, onReconcile: (value) => reconciliations.push(value) });
   t.after(() => reporter.stop());
   reporter.observe(outside);
   reporter.observe(inside);
@@ -64,9 +66,19 @@ test('lost exit acknowledgement reconciles using the newest reading', async (t) 
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(failures.length, 1);
   assert.equal(calls[1].action, 'return');
-  calls[1].resolve(state(false));
+  assert.equal(calls[1].body.expected_last_observed_at, null);
+  const committed = { ...state(true), last_observed_at: '2026-12-02T21:00:00.123456Z', status: 'observation_conflict' };
+  now += 100;
+  calls[1].resolve(committed);
   await tick();
   assert.equal(calls.length, 2);
+  assert.deepEqual(reconciliations, [committed]);
+  assert.equal(reporter.observe(inside, now - 1), false);
+  assert.equal(reporter.observe(inside, now), true);
+  assert.equal(calls[2].body.expected_last_observed_at, committed.last_observed_at);
+  calls[2].resolve({ ...state(false), last_observed_at: '2026-12-02T21:00:01.123456Z' });
+  await tick();
+  assert.equal(calls.length, 3);
 });
 
 test('first reading is sent after reload and failed return retries with its original observation', async (t) => {
@@ -203,12 +215,77 @@ test('server-anchored observation time survives a backward device clock correcti
   offset = 0;
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.ok(Date.now() < exitDeviceTime);
-  reporter.observe(inside, clock.fromDeviceTime(Date.now()));
+  assert.equal(clock.fromDeviceTime(Date.now()), undefined);
+  const convertFresh = clock.beginFreshAcquisition();
+  const freshTime = convertFresh(Date.now());
+  assert.notEqual(freshTime, undefined);
+  reporter.observe(inside, freshTime);
   await tick();
   assert.equal(calls.length, 2);
   assert.ok(Date.parse(calls[1].observed_at) > Date.parse(calls[0].observed_at));
   assert.equal(activeGrace, false);
   assert.deepEqual(states, [state(true), state(false)]);
+});
+
+test('a clock rollback cannot relabel a stale watcher fix as a fresh return', () => {
+  let monotonic = 100_000;
+  let wall = 200_000;
+  const clock = createObservationClock(new Date(wall).toISOString(), () => monotonic, () => wall);
+  const oldFix = wall;
+  assert.equal(clock.fromDeviceTime(oldFix), monotonic);
+  monotonic += 40_001;
+  wall += 40_001;
+  assert.equal(clock.fromDeviceTime(oldFix), undefined);
+  wall -= 40_001;
+  assert.equal(clock.fromDeviceTime(oldFix), undefined);
+  assert.equal(clock.fromDeviceTime(wall), undefined);
+  monotonic += 1000;
+  wall += 1000;
+  const convertFresh = clock.beginFreshAcquisition();
+  assert.equal(convertFresh(oldFix), undefined);
+  monotonic += 10;
+  wall += 10;
+  assert.equal(convertFresh(wall), monotonic);
+  assert.equal(clock.fromDeviceTime(oldFix), undefined);
+});
+
+test('a second clock change during fresh acquisition invalidates its result', () => {
+  let monotonic = 100_000;
+  let wall = 200_000;
+  const clock = createObservationClock(new Date(wall).toISOString(), () => monotonic, () => wall);
+  const convertFresh = clock.beginFreshAcquisition();
+  monotonic += 1000;
+  wall += 10_000;
+  assert.equal(convertFresh(wall), undefined);
+  assert.equal(clock.fromDeviceTime(wall), undefined);
+});
+
+test('a superseded in-flight report cannot requeue its old fix after reconciliation', async (t) => {
+  let now = Date.now();
+  const { reporter, calls } = harness({ now: () => now });
+  t.after(() => reporter.stop());
+  reporter.observe(inside);
+  now += 100;
+  reporter.discardPending();
+  reporter.observe(outside);
+  calls[0].reject(new Error('network'));
+  await tick();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].action, 'exit');
+  assert.equal(calls[1].body.observed_at, new Date(now).toISOString());
+});
+
+test('a server classification conflict requires reconciliation and drops queued fixes', async (t) => {
+  const reconciliations = [];
+  const { reporter, calls } = harness({ onReconcile: (value) => reconciliations.push(value) });
+  t.after(() => reporter.stop());
+  reporter.observe(outside);
+  reporter.observe(inside);
+  const conflict = { ...state(false), status: 'location_classification_conflict' };
+  calls[0].resolve(conflict);
+  await tick();
+  assert.deepEqual(reconciliations, [conflict]);
+  assert.equal(calls.length, 1);
 });
 
 test('a conflicting response discards superseded queued fixes and requires a new acquisition', async (t) => {
