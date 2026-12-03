@@ -9,6 +9,7 @@ const state = (outside) => ({
   session_id: sessionId,
   grace_deadline_at: outside ? '2026-12-03T00:00:00Z' : null,
   grace_period_remaining_seconds: outside ? 90 : 0,
+  last_observed_at: null,
 });
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -17,7 +18,8 @@ function harness(options = {}) {
   const states = [];
   const failures = [];
   const reporter = createGeofenceReporter({
-    memberId: 'synthetic-member', sessionId, retryMs: 1, ...options,
+    memberId: 'synthetic-member', sessionId, retryMs: 1,
+    initialState: state(false), onReconcile: () => {}, ...options,
     report(action, body, signal) {
       return new Promise((resolve, reject) => calls.push({ action, body, signal, resolve, reject }));
     },
@@ -43,6 +45,7 @@ test('exit and return are serialized, session-scoped, and include actual coordin
     latitude: 1, longitude: 2, accuracy_meters: 0,
     member_id: 'synthetic-member', session_id: sessionId,
     observed_at: new Date(returnTime).toISOString(),
+    expected_last_observed_at: null,
   });
   calls[1].resolve(state(false));
   await tick();
@@ -176,6 +179,7 @@ test('server-anchored observation time survives a backward device clock correcti
   const calls = [];
   const reporter = createGeofenceReporter({
     memberId: 'synthetic-member', sessionId, now: clock.now,
+    initialState: state(false), toServerTime: clock.toServerTime,
     async report(action, body) {
       calls.push(body);
       const observed = Date.parse(body.observed_at);
@@ -187,6 +191,7 @@ test('server-anchored observation time survives a backward device clock correcti
     },
     onState: (value) => states.push(value),
     onFailure: () => assert.fail('unexpected failure'),
+    onReconcile: () => assert.fail('unexpected reconciliation'),
   });
   t.after(() => reporter.stop());
   assert.equal(clock.fromDeviceTime(Date.now() + 60_000), undefined);
@@ -206,32 +211,90 @@ test('server-anchored observation time survives a backward device clock correcti
   assert.deepEqual(states, [state(true), state(false)]);
 });
 
-test('a conflicting stale response requests a fresh fix without re-dating the rejected observation', async (t) => {
+test('a conflicting response discards superseded queued fixes and requires a new acquisition', async (t) => {
   const reconciliations = [];
-  const { reporter, calls } = harness({ onReconcile: (value) => reconciliations.push(value) });
+  let now = Date.now();
+  const { reporter, calls } = harness({ now: () => now, onReconcile: (value) => reconciliations.push(value) });
   t.after(() => reporter.stop());
-  const now = Date.now();
-  const conflict = { ...state(true), status: 'stale_observation' };
+  const conflict = { ...state(true), status: 'observation_conflict', last_observed_at: '2026-12-02T21:00:00.123456Z' };
   reporter.observe(inside, now);
+  reporter.observe(outside, now + 1);
+  now += 10;
   calls[0].resolve(conflict);
   await tick();
   assert.deepEqual(reconciliations, [conflict]);
   assert.equal(calls.length, 1);
+  assert.equal(reporter.observe(outside, now - 1), false);
   reporter.observe(inside, now + 1);
-  reporter.observe(outside, now + 2);
-  calls[1].resolve(conflict);
-  await tick();
-  assert.equal(reconciliations.length, 1);
-  assert.equal(calls[2].action, 'exit');
-  calls[2].resolve(conflict);
+  assert.equal(calls[1].action, 'return');
+  assert.equal(calls[1].body.expected_last_observed_at, conflict.last_observed_at);
+  calls[1].resolve(state(false));
   await tick();
   assert.equal(reconciliations.length, 1);
 });
 
-test('documents with a plausible common clock do not rebase observations on unequal configuration latency', () => {
-  const fast = createObservationClock(new Date().toISOString());
-  const slow = createObservationClock(new Date(Date.now() - 4000).toISOString(), performance.now() - 4000);
-  assert.ok(Math.abs(fast.now() - slow.now()) < 100);
-  const skewed = createObservationClock(new Date(Date.now() + 60_000).toISOString());
-  assert.ok(skewed.now() - fast.now() > 59_000);
+test('calibration never treats a delayed configuration response as evidence of a correct device clock', () => {
+  const serverTime = Date.now() - 20_000;
+  const clock = createObservationClock(new Date(serverTime).toISOString());
+  const acquired = clock.now();
+  assert.ok(Math.abs(clock.toServerTime(acquired) - serverTime) < 100);
+  clock.synchronize(new Date().toISOString());
+  assert.ok(Math.abs(clock.toServerTime(clock.now()) - Date.now()) < 100);
+  assert.ok(clock.now() >= acquired);
+});
+
+test('unequal clock estimates cannot overwrite a newer accepted observation from another document', async (t) => {
+  const first = harness({ toServerTime: (value) => value + 3000 });
+  const second = harness();
+  t.after(() => { first.reporter.stop(); second.reporter.stop(); });
+  first.reporter.observe(outside);
+  second.reporter.observe(inside);
+  assert.equal(first.calls[0].body.expected_last_observed_at, null);
+  assert.equal(second.calls[0].body.expected_last_observed_at, null);
+  assert.ok(Date.parse(first.calls[0].body.observed_at) > Date.parse(second.calls[0].body.observed_at));
+  const accepted = { ...state(false), last_observed_at: '2026-12-02T21:00:00.123456Z' };
+  second.calls[0].resolve(accepted);
+  first.calls[0].resolve({ ...accepted, status: 'observation_conflict' });
+  await tick();
+  assert.equal(first.calls.length, 1);
+  // No retry of the old exit, and a new fix includes the exact server revision.
+  first.reporter.observe(inside);
+  assert.equal(first.calls[1].body.expected_last_observed_at, accepted.last_observed_at);
+});
+
+test('an invalid clock response requests a fresh acquisition after resynchronization', async (t) => {
+  let now = Date.now();
+  let offset = 20_000;
+  const reconciliations = [];
+  const { reporter, calls } = harness({ now: () => now, toServerTime: (value) => value + offset,
+    initialState: state(true), onReconcile: (value) => { offset = 0; reconciliations.push(value); } });
+  t.after(() => reporter.stop());
+  reporter.observe(inside);
+  const rejected = { ...state(true), status: 'invalid_observation_clock' };
+  now += 10;
+  calls[0].resolve(rejected);
+  await tick();
+  assert.deepEqual(reconciliations, [rejected]);
+  assert.equal(calls.length, 1);
+  reporter.observe(inside);
+  assert.equal(calls[1].body.observed_at, new Date(now).toISOString());
+});
+
+test('an expired failed return requests a fresh position even without another watcher callback', async (t) => {
+  let now = Date.now();
+  const initialState = state(true);
+  const reconciliations = [];
+  const { reporter, calls } = harness({ now: () => now, initialState, onReconcile: (value) => reconciliations.push(value) });
+  t.after(() => reporter.stop());
+  reporter.observe(inside);
+  calls[0].reject(new Error('network unavailable'));
+  now += 31_000;
+  for (let i = 0; !reconciliations.length && i < 50; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  assert.deepEqual(reconciliations, [initialState]);
+  assert.equal(calls.length, 1);
+  assert.equal(reporter.observe(inside, now - 1000), false);
+  reporter.observe(inside);
+  assert.equal(calls[1].body.observed_at, new Date(now).toISOString());
 });

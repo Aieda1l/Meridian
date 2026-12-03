@@ -159,7 +159,9 @@ export function useGeofence({ isCheckedIn, memberId, sessionId, scannerId, onChe
     let configRetry: ReturnType<typeof setTimeout> | undefined;
     let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
     let reconciling = false;
-    let pendingReconciliation: GraceState | undefined;
+    let pendingReconciliation = false;
+    let reconciliationGeneration = 0;
+    let watcherGeneration = 0;
     let latestPositionAt = -Infinity;
     let outsideCount = 0;
     let firstReading = true;
@@ -189,16 +191,17 @@ export function useGeofence({ isCheckedIn, memberId, sessionId, scannerId, onChe
     }
 
     async function start() {
+      const generation = ++watcherGeneration;
+      const isCurrent = () => !cancelled && generation === watcherGeneration;
       let cfg: GeofenceConfig;
       let clock: ReturnType<typeof createObservationClock>;
       try {
-        const requestStartedAt = performance.now();
         cfg = await apiFetch<GeofenceConfig>(`/geofence/config?session_id=${encodeURIComponent(sessionId!)}`, {
           signal: controller.signal,
         });
-        if (cancelled) return;
+        if (!isCurrent()) return;
         if (cfg.session_id !== sessionId) throw new Error('Geofence session changed');
-        clock = createObservationClock(cfg.server_time, requestStartedAt);
+        clock = createObservationClock(cfg.server_time);
       } catch {
         if (!cancelled) {
           console.warn('[Geofence] Failed to load configuration');
@@ -210,10 +213,17 @@ export function useGeofence({ isCheckedIn, memberId, sessionId, scannerId, onChe
       pollDuringGrace(cfg);
       const hasZones = (cfg.zones && cfg.zones.some((z) => z.polygon.length >= 3)) || cfg.polygon.length >= 3;
       if (!hasZones) return;
-      function observePosition(point: LatLng, accuracy: number, time: number) {
-        if (cancelled || !Number.isFinite(point.lat) || !Number.isFinite(point.lng) || !Number.isFinite(accuracy)) return false;
-        const observedAt = clock.fromDeviceTime(time);
-        if (observedAt === undefined || observedAt < latestPositionAt) return false;
+      latestPositionAt = -Infinity;
+      outsideCount = 0;
+      firstReading = true;
+      function observePosition(point: LatLng, accuracy: number, time: number | null | undefined) {
+        if (!isCurrent() || !Number.isFinite(point.lat) || !Number.isFinite(point.lng) || !Number.isFinite(accuracy)) return false;
+        const observedAt = typeof time === 'number' ? clock.fromDeviceTime(time) : undefined;
+        if (observedAt === undefined) {
+          if (!pendingReconciliation) requestReconciliation();
+          return false;
+        }
+        if (observedAt < latestPositionAt) return false;
         latestPositionAt = observedAt;
         const inside = isInsideAnyZone(point, cfg);
         if (inside) {
@@ -225,50 +235,57 @@ export function useGeofence({ isCheckedIn, memberId, sessionId, scannerId, onChe
         }
         firstReading = false;
         if (!inside && !outsideConfirmed) return false;
-        return reporter?.observe({ latitude: point.lat, longitude: point.lng, accuracy_meters: accuracy, outside: !inside }, observedAt) ?? false;
+        const accepted = reporter?.observe({ latitude: point.lat, longitude: point.lng, accuracy_meters: accuracy, outside: !inside }, observedAt) ?? false;
+        if (accepted && pendingReconciliation) {
+          pendingReconciliation = false;
+          if (reconcileTimer !== undefined) clearTimeout(reconcileTimer);
+          reconcileTimer = undefined;
+        }
+        return accepted;
+      }
+
+      function requestReconciliation() {
+        latestPositionAt = Math.max(latestPositionAt, clock.now());
+        pendingReconciliation = true;
+        reconciliationGeneration++;
+        if (reconcileTimer !== undefined) clearTimeout(reconcileTimer);
+        reconcileTimer = undefined;
+        scheduleReconciliation();
       }
 
       function scheduleReconciliation() {
-        const state = pendingReconciliation;
-        if (!state || cancelled || reconcileTimer !== undefined || reconciling) return;
-        if (state.server_time) clock.synchronize(state.server_time);
-        if (state.grace_deadline_at && Date.parse(state.grace_deadline_at) <= clock.now()) return;
-        const watermark = state.last_observed_at ? Date.parse(state.last_observed_at) : clock.now();
-        const delay = Math.max(1000, watermark - clock.now() + 50);
+        if (!pendingReconciliation || !isCurrent() || reconcileTimer !== undefined || reconciling) return;
+        const requestGeneration = reconciliationGeneration;
         reconcileTimer = setTimeout(async () => {
           reconcileTimer = undefined;
           reconciling = true;
           try {
             const fix = await Geolocation.getCurrentPosition({ enableHighAccuracy: true, maximumAge: 0, timeout: 5000 });
-            if (observePosition({ lat: fix.coords.latitude, lng: fix.coords.longitude }, fix.coords.accuracy, fix.timestamp) && pendingReconciliation === state) {
-              pendingReconciliation = undefined;
+            if (pendingReconciliation && requestGeneration === reconciliationGeneration) {
+              observePosition({ lat: fix.coords.latitude, lng: fix.coords.longitude }, fix.coords.accuracy, fix.timestamp);
             }
           } catch {
             if (!cancelled) console.warn('[Geofence] Fresh location unavailable');
           } finally {
-            reconciling = false;
+            if (isCurrent()) reconciling = false;
           }
-          if (pendingReconciliation === state && state.grace_deadline_at === null) pendingReconciliation = undefined;
           scheduleReconciliation();
-        }, delay);
+        }, 1000);
       }
 
       reporter = createGeofenceReporter({
         memberId, sessionId: sessionId!,
+        initialState: cfg,
         now: clock.now,
+        toServerTime: clock.toServerTime,
         report: (action, body, signal) => apiFetch<GraceState>(`/geofence/${action}`, {
           method: 'POST', body: JSON.stringify(body), signal,
         }),
         onState: (state) => {
-          pendingReconciliation = undefined;
-          if (reconcileTimer !== undefined) clearTimeout(reconcileTimer);
-          reconcileTimer = undefined;
+          if (state.server_time) clock.synchronize(state.server_time);
           pollDuringGrace(state);
         },
-        onReconcile: (state) => {
-          pendingReconciliation = state;
-          scheduleReconciliation();
-        },
+        onReconcile: requestReconciliation,
         onFailure: () => {
           console.warn('[Geofence] Failed to report location transition');
           onCheckoutRef.current?.();
@@ -283,7 +300,7 @@ export function useGeofence({ isCheckedIn, memberId, sessionId, scannerId, onChe
           stale: false,
           distanceFilter: 10,
         }, (position: any, err: any) => {
-          if (cancelled) return;
+          if (!isCurrent()) return;
           if (err) {
             console.warn('[Geofence] Location unavailable');
             if ((err.code === 1 || err.code === 'NOT_AUTHORIZED') && !permissionDeniedReported) {
@@ -296,14 +313,19 @@ export function useGeofence({ isCheckedIn, memberId, sessionId, scannerId, onChe
             return;
           }
           if (!position) return;
-          observePosition({ lat: position.latitude, lng: position.longitude }, position.accuracy ?? 10, position.time ?? Date.now());
+          observePosition({ lat: position.latitude, lng: position.longitude }, position.accuracy ?? 10, position.time);
         });
-        if (cancelled) await removeWatcher(id);
+        if (!isCurrent()) await removeWatcher(id);
         else watcherId = id;
       } catch {
         if (!cancelled) {
           console.warn('[Geofence] Failed to start location watcher');
+          watcherGeneration++;
           reporter?.stop();
+          pendingReconciliation = false;
+          if (reconcileTimer !== undefined) clearTimeout(reconcileTimer);
+          reconcileTimer = undefined;
+          reconciling = false;
           configRetry = setTimeout(() => void start(), 5000);
         }
       }

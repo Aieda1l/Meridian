@@ -71,6 +71,34 @@ def _observation_time(observed_at: datetime | None, now: datetime) -> datetime:
     return observed_at
 
 
+def _ordered_observation(
+    body: GeofenceExitRequest | GeofenceReturnRequest, session: Session, now: datetime,
+) -> datetime | str:
+    watermark = session.geofence_last_observed_at
+    coordinated = "expected_last_observed_at" in body.model_fields_set
+    if coordinated:
+        if body.session_id is None or body.observed_at is None:
+            raise HTTPException(status_code=422, detail="Coordinated reports require session_id and observed_at")
+        if body.expected_last_observed_at != watermark:
+            return "observation_conflict"
+    try:
+        observed_at = _observation_time(body.observed_at, now)
+    except HTTPException:
+        if coordinated:
+            return "invalid_observation_clock"
+        raise
+    if observed_at < session.check_in_at:
+        return "invalid_observation_clock" if coordinated else "stale_observation"
+    if coordinated:
+        # The client compares the exact previous watermark under the session
+        # row lock. Advance it on every accepted report, including no-ops.
+        # Acquisition clocks on different devices cannot establish exact order.
+        return max(now, watermark + timedelta(microseconds=1)) if watermark else now
+    if watermark is not None and observed_at <= watermark:
+        return "stale_observation"
+    return observed_at
+
+
 async def _get_zones_for_scanner(db: AsyncSession, scanner_id: str | None) -> list[dict]:
     """Fetch zone polygons linked to a specific scanner.
 
@@ -156,9 +184,9 @@ async def geofence_exit(
         )
 
     now = datetime.now(timezone.utc)
-    observed_at = _observation_time(body.observed_at, now)
-    if observed_at < session.check_in_at or (session.geofence_last_observed_at is not None and observed_at <= session.geofence_last_observed_at):
-        return {"status": "stale_observation", **_grace_state(session, now)}
+    observed_at = _ordered_observation(body, session, now)
+    if isinstance(observed_at, str):
+        return {"status": observed_at, **_grace_state(session, now)}
     session.geofence_last_observed_at = observed_at
     if session.geofence_grace_deadline_at is not None:
         response = {"status": "grace_period_active", **_grace_state(session, now)}
@@ -223,9 +251,9 @@ async def geofence_return(
         raise HTTPException(status_code=422, detail="Location is outside shop boundary; return not confirmed")
     deadline = session.geofence_grace_deadline_at
     now = datetime.now(timezone.utc)
-    observed_at = _observation_time(body.observed_at, now)
-    if observed_at < session.check_in_at or (session.geofence_last_observed_at is not None and observed_at <= session.geofence_last_observed_at):
-        return {"status": "stale_observation", **_grace_state(session, now)}
+    observed_at = _ordered_observation(body, session, now)
+    if isinstance(observed_at, str):
+        return {"status": observed_at, **_grace_state(session, now)}
     if deadline is not None and deadline <= now:
         raise HTTPException(status_code=410, detail="Grace period has expired")
 

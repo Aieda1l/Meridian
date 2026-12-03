@@ -205,6 +205,50 @@ async def test_geofence_deadline_lifecycle(monkeypatch):
             assert (await post("exit", at(outside, 60_000))).status_code == 422
             assert (await post("exit", at(outside, 500))).status_code == 200
 
+            # Coordinated clients compare the exact server revision. Different
+            # configuration response latency can reverse their estimated times.
+            config = (await client.get(config_path, headers=headers)).json()
+            revision = config["last_observed_at"]
+            invalid = await post("return", dict(at(inside, 60_000), expected_last_observed_at=revision))
+            assert invalid.status_code == 200, invalid.text
+            assert invalid.json()["status"] == "invalid_observation_clock"
+            assert invalid.json()["last_observed_at"] == revision
+            assert invalid.json()["grace_deadline_at"] == config["grace_deadline_at"]
+            accepted = await post("return", dict(at(inside, 600), expected_last_observed_at=revision))
+            assert accepted.status_code == 200, accepted.text
+            returned = accepted.json()
+            assert returned["status"] == "return_confirmed"
+            assert returned["last_observed_at"] != revision
+            assert returned["grace_deadline_at"] is None
+            delayed_exit = await post("exit", dict(at(outside, 3000), expected_last_observed_at=revision))
+            assert delayed_exit.status_code == 200, delayed_exit.text
+            assert delayed_exit.json()["status"] == "observation_conflict"
+            assert delayed_exit.json()["grace_deadline_at"] is None
+            assert delayed_exit.json()["last_observed_at"] == returned["last_observed_at"]
+            assert (await read_session()).geofence_grace_deadline_at is None
+
+            # Both concurrent reports start from the same revision. Exactly
+            # one may advance it even when the estimated times disagree.
+            expected = returned["last_observed_at"]
+            concurrent = await asyncio.gather(
+                post("exit", dict(at(outside, 3000), expected_last_observed_at=expected)),
+                post("return", dict(at(inside, 1000), expected_last_observed_at=expected)),
+            )
+            assert all(response.status_code == 200 for response in concurrent)
+            responses = [response.json() for response in concurrent]
+            assert sum(response["status"] == "observation_conflict" for response in responses) == 1
+            assert responses[0]["last_observed_at"] == responses[1]["last_observed_at"]
+            assert responses[0]["grace_deadline_at"] == responses[1]["grace_deadline_at"]
+            current_revision = responses[0]["last_observed_at"]
+            new_exit = await post("exit", dict(outside, observed_at=datetime.now(UTC).isoformat(),
+                                               expected_last_observed_at=current_revision))
+            assert new_exit.status_code == 200, new_exit.text
+            assert new_exit.json()["grace_deadline_at"] is not None
+            duplicate = await post("exit", dict(outside, observed_at=datetime.now(UTC).isoformat(),
+                                                expected_last_observed_at=current_revision))
+            assert duplicate.json()["status"] == "observation_conflict"
+            assert duplicate.json()["grace_deadline_at"] == new_exit.json()["grace_deadline_at"]
+
             # Hold the attendance row during a checkout; bulk admin operations
             # must report contention atomically and force-checkout must recheck.
             async with async_session_factory() as db:

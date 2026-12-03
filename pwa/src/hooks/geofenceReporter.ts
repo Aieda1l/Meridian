@@ -3,7 +3,7 @@ export interface GraceState {
   grace_deadline_at: string | null;
   grace_period_remaining_seconds: number;
   server_time?: string;
-  last_observed_at?: string | null;
+  last_observed_at: string | null;
   status?: string;
 }
 
@@ -21,32 +21,34 @@ interface ReporterOptions {
     member_id: string;
     session_id: string;
     observed_at: string;
+    expected_last_observed_at: string | null;
   }, signal: AbortSignal) => Promise<GraceState>;
   onState: (state: GraceState) => void;
   onFailure: () => void;
-  onReconcile?: (state: GraceState) => void;
+  onReconcile: (state: GraceState) => void;
+  initialState: GraceState;
   now?: () => number;
+  toServerTime?: (observedAt: number) => number;
   retryMs?: number;
   requestTimeoutMs?: number;
 }
 
-// Use the browser's shared monotonic time scale across documents. Calibrate
-// against the server when it is implausibly far from server time, allowing for
-// the configuration request's round-trip latency.
-export function createObservationClock(serverTime: string, requestStartedAt = performance.now()) {
-  const serverAtStart = Date.parse(serverTime);
-  if (!Number.isFinite(serverAtStart)) throw new Error('Invalid geofence server time');
-  const receivedAt = performance.now();
-  const localAtStart = performance.timeOrigin + receivedAt;
-  const roundTrip = Math.max(0, receivedAt - requestStartedAt);
-  let offset = localAtStart < serverAtStart - 1000 || localAtStart > serverAtStart + roundTrip + 1000
-    ? serverAtStart - localAtStart : 0;
-  const now = () => Math.floor(performance.timeOrigin + performance.now() + offset);
+// Keep acquisition ordering and retry age on the document's monotonic clock.
+// The server sample at reception gives a conservative timestamp for freshness
+// validation. Cross-document ordering is enforced by the server watermark.
+export function createObservationClock(serverTime: string) {
+  const now = () => Math.floor(performance.timeOrigin + performance.now());
+  function offsetFrom(sample: string) {
+    const serverNow = Date.parse(sample);
+    if (!Number.isFinite(serverNow)) throw new Error('Invalid geofence server time');
+    return serverNow - now();
+  }
+  let offset = offsetFrom(serverTime);
   return {
     now,
+    toServerTime(observedAt: number) { return observedAt + offset; },
     synchronize(serverTime: string) {
-      const serverNow = Date.parse(serverTime);
-      if (serverNow > now() + 1000) offset = serverNow - performance.timeOrigin - performance.now();
+      offset = offsetFrom(serverTime);
     },
     fromDeviceTime(deviceTime: number) {
       const age = Date.now() - deviceTime;
@@ -56,17 +58,27 @@ export function createObservationClock(serverTime: string, requestStartedAt = pe
   };
 }
 
-export function createGeofenceReporter({ memberId, sessionId, report, onState, onFailure, onReconcile, now = Date.now, retryMs = 2000, requestTimeoutMs = 10_000 }: ReporterOptions) {
-  const pending: { reading: GeofenceReading; observedAt: number }[] = [];
+export function createGeofenceReporter({ memberId, sessionId, report, onState, onFailure, onReconcile, initialState, now = Date.now, toServerTime = (time) => time, retryMs = 2000, requestTimeoutMs = 10_000 }: ReporterOptions) {
+  const pending: { reading: GeofenceReading; observedAt: number; serverObservedAt: number }[] = [];
+  let lastState = initialState;
   let stopped = false;
   let inFlight = false;
   let latestObservedAt = -Infinity;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let controller: AbortController | undefined;
 
+  function reconcile() {
+    pending.length = 0;
+    latestObservedAt = Math.max(latestObservedAt, now());
+    onReconcile(lastState);
+  }
+
   async function drain() {
     if (stopped || inFlight || retryTimer !== undefined) return;
-    while (pending.length && now() - pending[0].observedAt > 30_000) pending.shift();
+    if (pending.length && now() - pending[0].observedAt > 30_000) {
+      reconcile();
+      return;
+    }
     const observation = pending.shift();
     if (!observation) return;
     const { outside, ...location } = observation.reading;
@@ -81,17 +93,19 @@ export function createGeofenceReporter({ memberId, sessionId, report, onState, o
       const state = await Promise.race([
         report(outside ? 'exit' : 'return', {
           ...location, member_id: memberId, session_id: sessionId,
-          observed_at: new Date(observation.observedAt).toISOString(),
+          observed_at: new Date(observation.serverObservedAt).toISOString(),
+          expected_last_observed_at: lastState.last_observed_at,
         }, requestController.signal),
         aborted,
       ]);
       if (stopped) return;
       if (state.session_id !== sessionId) throw new Error('Geofence session changed');
+      lastState = state;
       onState(state);
-      if (state.status === 'stale_observation' && !pending.length && outside !== (state.grace_deadline_at !== null)) {
-        // Do not re-date the rejected fix. Obtain a fresh position if the
-        // latest local reading disagrees with the authoritative state.
-        onReconcile?.(state);
+      if (state.status === 'observation_conflict' || state.status === 'invalid_observation_clock' || state.status === 'stale_observation') {
+        // Another document advanced the revision, or the timestamp cannot be
+        // trusted. Queued fixes were acquired against the superseded state.
+        reconcile();
       }
     } catch {
       if (stopped) return;
@@ -121,9 +135,8 @@ export function createGeofenceReporter({ memberId, sessionId, report, onState, o
       if (!Number.isFinite(observedAt) || observedAt < latestObservedAt) return false;
       latestObservedAt = observedAt;
       // Coalesce repeated readings on one side, retaining each transition.
-      while (pending.length && currentTime - pending[0].observedAt > 30_000) pending.shift();
       if (pending[pending.length - 1]?.reading.outside === reading.outside) pending.pop();
-      pending.push({ reading, observedAt });
+      pending.push({ reading, observedAt, serverObservedAt: toServerTime(observedAt) });
       void drain();
       return true;
     },
