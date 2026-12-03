@@ -185,7 +185,9 @@ Apple registration listings are scoped to the registered device and configured p
 
 Rolling back to an older backend disables these protections. Keep scanner and Wallet traffic stopped during rollback and preserve the newer schema where possible. Downgrading 009 removes Apple device scopes, and downgrading 010 discards durable QR history. Re-upgrading 010 establishes a new cutover window, leaving older unacknowledged QR events pending. Do not replay pending events through an older backend.
 
-Apple pass downloads include a full-precision revision ETag for conditional requests. Clients sending only the second-precision If-Modified-Since date cannot distinguish updates made within the same second; clients using ETags can distinguish those member revisions. Verify the conditional-request behavior with physical Apple Wallet during release testing.
+Apple pass downloads include a content-derived ETag for conditional requests. Date-only requests always receive the latest pass because timestamps can collide or arrive out of order. Device update listings return all registered serials for the requested device and pass type, even with an update tag, to avoid missing late-committing updates. This may increase pass-generation work and download traffic. Verify the conditional-request behavior with physical Apple Wallet during release testing.
+
+The scanner records a durable local marker before sending a live scan. Definite pre-dispatch connection failures can enter the offline queue, while uncertain outcomes require manual review. An administrator can review an uncertain scan in scanner settings, verify the attendance record and audit log in the admin application, and reauthenticate to acknowledge the review after refreshing attendance. The acknowledgement is recorded locally and does not modify server attendance. If an unresolved scan has no known member identity, the scanner conservatively blocks other potentially conflicting scans until reconciliation. Preserve the local database and review records under the organization's data-retention policy.
 
 ## License
 

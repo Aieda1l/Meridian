@@ -89,6 +89,8 @@ async def test_pass_transfer_revokes_credentials_and_waiting_requests(monkeypatc
     issued = []
     def generate(**kwargs):
         issued.append(kwargs)
+        if kwargs["member_name"] == "Updated synthetic name":
+            return b"updated-synthetic-pkpass"
         return b"synthetic-pkpass"
     monkeypatch.setattr(passes, "generate_pkpass", generate)
     provider_started = asyncio.Event()
@@ -268,10 +270,10 @@ async def test_pass_transfer_revokes_credentials_and_waiting_requests(monkeypatc
             assert latest.headers["Last-Modified"] == updated_at.astimezone(UTC).strftime("%a, %d %b %Y %H:%M:%S GMT")
             same_second = await client.get(latest_path, headers={**new_apple_headers,
                 "If-Modified-Since": latest.headers["Last-Modified"]})
-            assert same_second.status_code == 304 and not same_second.content
+            assert same_second.status_code == 200 and same_second.content == b"synthetic-pkpass"
             newer = (updated_at + timedelta(seconds=1)).astimezone(UTC).strftime("%a, %d %b %Y %H:%M:%S GMT")
             unchanged = await client.get(latest_path, headers={**new_apple_headers, "If-Modified-Since": newer})
-            assert unchanged.status_code == 304 and not unchanged.content
+            assert unchanged.status_code == 200 and unchanged.content == b"synthetic-pkpass"
             assert unchanged.headers["Cache-Control"] == "no-store"
             unchanged = await client.get(latest_path, headers={**new_apple_headers,
                 "If-None-Match": latest.headers["ETag"], "If-Modified-Since": latest.headers["Last-Modified"]})
@@ -285,11 +287,23 @@ async def test_pass_transfer_revokes_credentials_and_waiting_requests(monkeypatc
             updated = await client.get(latest_path, headers={**new_apple_headers,
                 "If-None-Match": latest.headers["ETag"], "If-Modified-Since": newer})
             assert updated.status_code == 200
+            assert updated.content == b"updated-synthetic-pkpass"
             assert updated.headers["ETag"] != latest.headers["ETag"]
             assert updated.headers["Last-Modified"] == latest.headers["Last-Modified"]
             date_only = await client.get(latest_path, headers={**new_apple_headers,
                 "If-Modified-Since": latest.headers["Last-Modified"]})
-            assert date_only.status_code == 304
+            assert date_only.status_code == 200
+            # A revision that commits with a timestamp before the client's
+            # cursor must remain discoverable, and other devices stay excluded.
+            async with async_session_factory() as db:
+                member = await db.get(Member, member_id)
+                member.updated_at = updated_at - timedelta(seconds=1)
+                await db.commit()
+            listing = await client.get("/passes/devices/new-device/registrations/pass.test",
+                params={"passesUpdatedSince": updated_at.isoformat()})
+            assert listing.status_code == 200
+            assert listing.json()["serialNumbers"] == [new_pass["serial"]]
+            assert (await client.get(old_list_path, params={"passesUpdatedSince": updated_at.isoformat()})).status_code == 204
             assert (await client.post(new_apple_path, headers=new_apple_headers, json={"pushToken": "rotated-apple"})).status_code == 200
             assert (await client.delete(new_apple_path, headers=new_apple_headers)).status_code == 200
             assert (await client.get("/passes/devices/new-device/registrations/pass.test")).status_code == 204
@@ -322,6 +336,104 @@ async def test_pass_transfer_revokes_credentials_and_waiting_requests(monkeypatc
             await db.execute(delete(Season).where(Season.id == season_id))
             await db.commit()
         await redis.delete(f"scanner_auth:{hashlib.sha256(scanner_key.encode()).hexdigest()}", *used_qr_keys)
+        await redis.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_timeout_skips_session_locked_by_multi_member_offline_batch(monkeypatch):
+    url = make_url(settings.DATABASE_URL)
+    assert url.host in {"localhost", "127.0.0.1"} and url.database == "meridian_test"
+    assert urlparse(settings.REDIS_URL).hostname in {"localhost", "127.0.0.1"}
+    from app.api.routers import scanner as scanner_router
+    from app.main import app
+    from app.services.timeout import run_auto_timeout
+
+    member_ids = sorted([uuid.uuid4(), uuid.uuid4()], reverse=True)
+    serials = [uuid.uuid4(), uuid.uuid4()]
+    session_ids = [uuid.uuid4(), uuid.uuid4()]
+    season_id = uuid.uuid4()
+    scanner_id, scanner_key = f"test-{uuid.uuid4()}", str(uuid.uuid4())
+    secret = pyotp.random_base32()
+    now = datetime.now(UTC)
+    monkeypatch.setattr(settings, "DEBUG_SKIP_SCAN_VALIDATION", False)
+    async with async_session_factory() as db:
+        db.add_all([
+            Season(id=season_id, name="Timeout batch test", is_active=True,
+                   start_date=now.date() - timedelta(days=2), end_date=now.date() + timedelta(days=1)),
+            Scanner(id=scanner_id, name="Synthetic scanner",
+                    api_key_hashed=bcrypt.hashpw(scanner_key.encode(), bcrypt.gensalt(4)).decode()),
+        ])
+        for member_id, serial in zip(member_ids, serials, strict=True):
+            db.add(Member(id=member_id, member_number=member_id.hex[:12], role=MemberRole.student,
+                          password_hashed=bcrypt.hashpw(b"synthetic-test-password", bcrypt.gensalt(4)).decode(),
+                          pass_serial=serial, totp_secret_encrypted=await pgp_encrypt(db, secret)))
+        await db.flush()
+        for member_id, session_id in zip(member_ids, session_ids, strict=True):
+            db.add(Session(id=session_id, member_id=member_id, season_id=season_id, scanner_id=scanner_id,
+                           check_in_at=now - timedelta(hours=13), check_in_method=CheckInMethod.nfc,
+                           status=SessionStatus.open))
+        await db.commit()
+
+    first_locked = asyncio.Event()
+    release_batch = asyncio.Event()
+    apply_event = scanner_router._apply_offline_event
+
+    async def pause_after_first(db, scanner, serial, event):
+        await apply_event(db, scanner, serial, event)
+        if serial == str(serials[0]):
+            await db.flush()
+            first_locked.set()
+            await release_batch.wait()
+
+    monkeypatch.setattr(scanner_router, "_apply_offline_event", pause_after_first)
+    events = [{"event_id": str(uuid.uuid4()), "serial": str(serial), "method": "nfc",
+               "action": "checkout", "nfc_payload": generate_nfc_payload(str(serial), secret),
+               "timestamp": (now - timedelta(minutes=1)).isoformat()} for serial in serials]
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False, client=("192.0.2.54", 12345))
+    batch = None
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as client:
+            batch = asyncio.create_task(client.post("/scanner/flush-queue/v2",
+                headers={"X-Scanner-Key": scanner_key}, json={"events": events}))
+            await asyncio.wait_for(first_locked.wait(), 5)
+            async with async_session_factory() as db:
+                # The batch holds the first session and both member locks.
+                # Timeout must skip the held session and commit the other one
+                # without waiting for the batch to release its locks.
+                closed = await asyncio.wait_for(run_auto_timeout(db, redis), 5)
+                assert closed == [str(session_ids[1])]
+                await asyncio.wait_for(db.commit(), 5)
+            release_batch.set()
+            response = await asyncio.wait_for(batch, 5)
+            assert response.status_code == 200, response.text
+            assert response.json()["acknowledged_event_ids"] == [events[0]["event_id"]]
+            assert len(response.json()["errors"]) == 1
+        async with async_session_factory() as db:
+            first = await db.get(Session, session_ids[0])
+            second = await db.get(Session, session_ids[1])
+            assert first.status == SessionStatus.closed
+            assert second.status == SessionStatus.flagged
+            assert second.flag_reason == "auto_timeout"
+            assert first.check_out_method.value == "nfc"
+            assert second.check_out_method.value == "auto_timeout"
+            assert await db.get(OfflineEventReceipt, (scanner_id, uuid.UUID(events[0]["event_id"]))) is not None
+            assert await db.get(OfflineEventReceipt, (scanner_id, uuid.UUID(events[1]["event_id"]))) is None
+    finally:
+        release_batch.set()
+        if batch is not None:
+            await asyncio.gather(batch, return_exceptions=True)
+        async with async_session_factory() as db:
+            await db.execute(delete(Notification).where(Notification.recipient_id.in_(member_ids)))
+            await db.execute(delete(AdminEvent).where(or_(AdminEvent.actor_id.in_(member_ids),
+                AdminEvent.target_id.in_(member_ids), AdminEvent.detail["scanner_id"].astext == scanner_id)))
+            await db.execute(delete(Session).where(Session.id.in_(session_ids)))
+            await db.execute(delete(OfflineEventReceipt).where(OfflineEventReceipt.scanner_id == scanner_id))
+            await db.execute(delete(Member).where(Member.id.in_(member_ids)))
+            await db.execute(delete(Scanner).where(Scanner.id == scanner_id))
+            await db.execute(delete(Season).where(Season.id == season_id))
+            await db.commit()
+        await redis.delete(f"scanner_auth:{hashlib.sha256(scanner_key.encode()).hexdigest()}")
         await redis.aclose()
         await engine.dispose()
 

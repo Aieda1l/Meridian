@@ -49,11 +49,14 @@ async def run_auto_timeout(db: AsyncSession, redis_client: Redis) -> List[str]:
         stale_session_ids = result.scalars().all()
 
         for sid in stale_session_ids:
-            # Row-level lock: ensure the session wasn't closed manually right as we loop
+            # Skip sessions held by attendance writers. Offline batches keep
+            # multiple session locks until commit and may visit them in a
+            # different order. The next timeout run retries skipped sessions.
             res = await db.execute(
                 select(Session)
-                .where(Session.id == sid, Session.status == SessionStatus.open)
-                .with_for_update()
+                .where(Session.id == sid, Session.status == SessionStatus.open,
+                       Session.check_in_at <= cutoff)
+                .with_for_update(skip_locked=True)
             )
             locked_session = res.scalar_one_or_none()
             if locked_session:
@@ -97,7 +100,7 @@ async def run_auto_timeout(db: AsyncSession, redis_client: Redis) -> List[str]:
                         Session.status == SessionStatus.open,
                         Session.geofence_exit_at.is_not(None),
                     )
-                    .with_for_update()
+                    .with_for_update(skip_locked=True)
                 )
                 locked_session = res.scalar_one_or_none()
                 if locked_session and locked_session.geofence_exit_at is not None:

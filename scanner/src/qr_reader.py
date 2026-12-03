@@ -30,6 +30,7 @@ class QrReaderThread(QThread):
     _DECODE_WIDTH = 640          # px — scale down before pyzbar
     _PREVIEW_EVERY = 3           # emit 1 preview frame every N captures
     _SELFIE_QUALITY = 60         # JPEG quality for selfie snapshots
+    _ABSENCE_SECONDS = 0.5
 
     def __init__(self, webcam_index: int = 0, selfie_enabled: bool = True) -> None:
         super().__init__()
@@ -39,15 +40,21 @@ class QrReaderThread(QThread):
         self._webcam_index = webcam_index
         self._selfie_enabled = selfie_enabled
         self._attendance_qr_present = False
+        self._absent_since: float | None = None
 
     def _should_emit_qr(self, _uri: str) -> bool:
+        self._absent_since = None
         if self._attendance_qr_present:
             return False
         self._attendance_qr_present = True
         return True
 
     def _reset_qr_presence(self) -> None:
-        self._attendance_qr_present = False
+        now = time.monotonic()
+        if self._absent_since is None:
+            self._absent_since = now
+        elif now - self._absent_since >= self._ABSENCE_SECONDS:
+            self._attendance_qr_present = False
 
     def run(self) -> None:
         cap = cv2.VideoCapture(self._webcam_index)
@@ -65,11 +72,13 @@ class QrReaderThread(QThread):
                 paused = self._paused
 
             if paused:
+                self._absent_since = None
                 time.sleep(0.05)
                 continue
 
             ret, frame = cap.read()
             if not ret:
+                self._absent_since = None
                 time.sleep(0.05)
                 continue
 

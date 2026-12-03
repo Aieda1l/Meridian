@@ -16,7 +16,7 @@ import hmac
 import logging
 import uuid
 from datetime import UTC, datetime
-from email.utils import format_datetime, parsedate_to_datetime
+from email.utils import format_datetime
 
 import bcrypt
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
@@ -279,7 +279,8 @@ async def apple_get_latest_pass(
 ):
     """Return the latest .pkpass file for the given serial.
 
-    Supports If-None-Match and If-Modified-Since conditional requests.
+    Supports If-None-Match conditional requests. Date-only requests refresh
+    conservatively because database revisions can share or precede an HTTP date.
     """
     _require_apple_pass_type(pass_type_id)
     member = await _get_member_by_serial(db, serial_number)
@@ -288,32 +289,22 @@ async def apple_get_latest_pass(
 
     _verify_apple_auth(request, member)
 
-    # HTTP dates have only second precision. A weak ETag retains the full
-    # member revision so ETag-aware clients can distinguish same-second updates.
-    revision = hashlib.sha256(f"{member.pass_serial}:{member.updated_at.isoformat()}".encode()).hexdigest()
-    etag = f'W/"{revision}"'
+    # A representation can change without a member timestamp change (for
+    # example after a signing certificate or pass configuration update).
+    # Validate the actual generated package, including its signature.
+    pkpass_bytes = await _generate_pkpass_for_member(db, member)
+    await db.commit()
+    etag = f'"{hashlib.sha256(pkpass_bytes).hexdigest()}"'
     headers = {
         "Cache-Control": "no-store",
         "Last-Modified": format_datetime(member.updated_at.astimezone(UTC), usegmt=True),
         "ETag": etag,
     }
     if_none_match = request.headers.get("If-None-Match")
-    if_modified_since = request.headers.get("If-Modified-Since")
     if if_none_match is not None:
         if any(tag.strip().removeprefix("W/") in {"*", etag.removeprefix("W/")}
                for tag in if_none_match.split(",")):
             return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
-    elif if_modified_since:
-        try:
-            client_date = parsedate_to_datetime(if_modified_since)
-            last_modified = member.updated_at.astimezone(UTC).replace(microsecond=0)
-            if client_date.tzinfo is not None and last_modified <= client_date.astimezone(UTC):
-                return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
-        except (TypeError, ValueError, OverflowError):
-            pass  # Ignore malformed date headers
-
-    pkpass_bytes = await _generate_pkpass_for_member(db, member)
-    await db.commit()
 
     return Response(
         content=pkpass_bytes,
@@ -337,9 +328,10 @@ async def apple_list_updated_passes(
     passesUpdatedSince: str | None = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
-    """Return serial numbers of passes updated since the given tag.
+    """Return serial numbers registered to this device and pass type.
 
-    The ``passesUpdatedSince`` query param is an opaque tag (ISO timestamp).
+    Accept the opaque update tag for protocol compatibility. Transaction-start
+    timestamps can become visible out of order, so return all scoped serials.
     """
     _require_apple_pass_type(pass_type_id)
     response.headers["Cache-Control"] = "no-store"
@@ -350,15 +342,6 @@ async def apple_list_updated_passes(
         Member.is_active == True,  # noqa: E712
         Member.pass_serial.is_not(None),
     )
-
-    if passesUpdatedSince:
-        try:
-            since = datetime.fromisoformat(passesUpdatedSince)
-            if since.utcoffset() is None:
-                raise ValueError("Update tag must include a time zone")
-            query = query.where(Member.updated_at > since)
-        except ValueError:
-            pass  # Ignore malformed timestamps
 
     result = await db.execute(query)
     members = result.scalars().all()

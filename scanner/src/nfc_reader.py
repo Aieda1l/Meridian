@@ -17,11 +17,15 @@ class NfcReaderThread(QThread):
         super().__init__()
         self._running = True
         self._last_uri: str | None = None
+        self._absent_polls = 0
 
     def _reset_card_presence(self) -> None:
-        self._last_uri = None
+        self._absent_polls += 1
+        if self._absent_polls >= 2:
+            self._last_uri = None
 
     def _should_emit_uri(self, uri: str) -> bool:
+        self._absent_polls = 0
         if uri == self._last_uri:
             return False
         self._last_uri = uri
@@ -39,7 +43,7 @@ class NfcReaderThread(QThread):
             try:
                 reader_list = readers()
                 if not reader_list:
-                    self._reset_card_presence()
+                    self._absent_polls = 0
                     self.reader_status.emit(False)
                     time.sleep(2)
                     continue
@@ -53,7 +57,7 @@ class NfcReaderThread(QThread):
                     connection = reader.createConnection()
                     connection.connect()
                     connected = True
-                    attendance_uri_seen = False
+                    self._absent_polls = 0
 
                     # Select NDEF application
                     SELECT_NDEF = [0x00, 0xA4, 0x04, 0x00, 0x07, 0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01]
@@ -76,23 +80,23 @@ class NfcReaderThread(QThread):
                                 uri = payload[start:end] if end > 0 else payload[start:]
                                 uri = uri.strip()
                                 if uri.startswith("frcattend://"):
-                                    attendance_uri_seen = True
                                     if self._should_emit_uri(uri):
                                         self.card_detected.emit(uri)
-                    if not attendance_uri_seen:
+                except NoCardException:
+                    if not connected:
                         self._reset_card_presence()
-                except (NoCardException, CardConnectionException):
-                    self._reset_card_presence()
+                except CardConnectionException:
+                    self._absent_polls = 0
                 finally:
                     if connected and connection is not None:
                         try:
                             connection.disconnect()
                         except (NoCardException, CardConnectionException):
-                            self._reset_card_presence()
+                            self._absent_polls = 0
 
                 time.sleep(0.5)
             except Exception:
-                self._reset_card_presence()
+                self._absent_polls = 0
                 self.reader_status.emit(False)
                 time.sleep(2)
 
